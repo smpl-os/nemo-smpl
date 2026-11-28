@@ -2,7 +2,9 @@
 """Verify saved folders survive a real process exit in a private profile."""
 
 import os
+import pty
 import ctypes
+import fcntl
 import math
 from pathlib import Path
 import shutil
@@ -10,6 +12,7 @@ import struct
 import subprocess
 import sys
 import time
+import termios
 import wave
 
 
@@ -47,6 +50,9 @@ def send_key(inspector, title, key, env, control=False):
     finally:
         x11.XCloseDisplay(display)
 
+def attach_terminal():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
 
 def main():
     if os.environ.get("NEMO_TEST_ISOLATED") != "1":
@@ -78,6 +84,60 @@ def main():
     audio_server = None
     with log_path.open("w+") as log:
         try:
+            master, slave = pty.openpty()
+            try:
+                subprocess.run(
+                    [executable, "."], cwd=terminal, stdin=slave, stdout=slave,
+                    stderr=log, env=env, check=True, timeout=5,
+                    start_new_session=True, preexec_fn=attach_terminal,
+                )
+                subprocess.run(
+                    [inspector, "--wait-for-title", f"{terminal.name} - {terminal}"],
+                    env=env, check=True, timeout=15,
+                )
+                subprocess.run(
+                    [executable, "."], cwd=other_terminal, stdin=slave, stdout=slave,
+                    stderr=log, env=env, check=True, timeout=5,
+                    start_new_session=True, preexec_fn=attach_terminal,
+                )
+                subprocess.run(
+                    [inspector, "--wait-for-title", f"{other_terminal.name} - {other_terminal}"],
+                    env=env, check=True, timeout=15,
+                )
+            finally:
+                os.close(slave)
+                os.close(master)
+            # Closing the launching terminal must not close detached windows.
+            subprocess.run(
+                [inspector, "--wait-for-title", f"{terminal.name} - {terminal}"],
+                env=env, check=True, timeout=15,
+            )
+            subprocess.run(
+                [executable, "--quit"], env=env, stdout=log, stderr=log,
+                check=True, timeout=20,
+            )
+            master, slave = pty.openpty()
+            try:
+                process = subprocess.Popen(
+                    [executable, "--foreground", "."], cwd=terminal,
+                    stdin=slave, stdout=slave, stderr=log, env=env,
+                    start_new_session=True, preexec_fn=attach_terminal,
+                )
+                subprocess.run(
+                    [inspector, "--wait-for-title", f"{terminal.name} - {terminal}"],
+                    env=env, check=True, timeout=15,
+                )
+                if process.poll() is not None:
+                    raise RuntimeError("Explicit foreground Nemo unexpectedly detached")
+                subprocess.run(
+                    [executable, "--quit"], env=env, stdout=log, stderr=log,
+                    check=True, timeout=20,
+                )
+                if process.wait(timeout=10) != 0:
+                    raise RuntimeError("Foreground Nemo did not exit cleanly")
+            finally:
+                os.close(slave)
+                os.close(master)
             # Resolve relative arguments in the launcher, not the primary
             # process's working directory, before forwarding them over D-Bus.
             process = subprocess.Popen(

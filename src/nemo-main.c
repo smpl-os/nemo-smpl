@@ -51,11 +51,73 @@
 #include <exempi/xmp.h>
 #endif
 
+#ifdef NEMO_SMPL
+static void
+terminal_child_setup (gpointer unused)
+{
+	if (setsid () == -1) {
+		const char message[] = "Unable to detach Nemo from the terminal session.\n";
+		(void) write (STDERR_FILENO, message, sizeof message - 1);
+		_exit (EXIT_FAILURE);
+	}
+}
+
+static int
+launch_from_terminal (int argc, char **argv)
+{
+	g_autoptr (GError) error = NULL;
+	g_autofree char *executable = g_file_read_link ("/proc/self/exe", &error);
+	if (executable == NULL) {
+		g_printerr ("Unable to locate Nemo for terminal launch: %s\n", error->message);
+		return EXIT_FAILURE;
+	}
+	char **arguments = g_new0 (char *, argc + 2);
+	arguments[0] = executable;
+	arguments[1] = "--foreground";
+	for (int i = 1; i < argc; i++)
+		arguments[i + 1] = argv[i];
+	gboolean launched = g_spawn_async (NULL, arguments, NULL, 0,
+					  terminal_child_setup, NULL, NULL, &error);
+	g_free (arguments);
+	if (!launched) {
+		g_printerr ("Unable to launch Nemo: %s\n", error->message);
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+#endif
+
 int
 main (int argc, char *argv[])
 {
 	gint retval;
 	NemoApplication *application;
+
+#ifdef NEMO_SMPL
+	gboolean foreground = FALSE;
+	gboolean informational = FALSE;
+	for (int i = 1; i < argc; i++) {
+		if (g_str_equal (argv[i], "--"))
+			break;
+		if (g_str_equal (argv[i], "--foreground")) {
+			foreground = TRUE;
+			for (int j = i; j < argc; j++)
+				argv[j] = argv[j + 1];
+			argc--;
+			i--;
+		} else if (g_str_equal (argv[i], "--version") ||
+			   g_str_has_prefix (argv[i], "--help") ||
+			   g_str_equal (argv[i], "-h") ||
+			   g_str_equal (argv[i], "--check") ||
+			   g_str_equal (argv[i], "--quit") ||
+			   g_str_equal (argv[i], "--debug")) {
+			informational = TRUE;
+		}
+	}
+	if (!foreground && !informational && g_getenv ("NEMO_DEBUG") == NULL &&
+	    isatty (STDIN_FILENO) && isatty (STDOUT_FILENO))
+		return launch_from_terminal (argc, argv);
+#endif
 
 	nemo_malloc_setup ();
 

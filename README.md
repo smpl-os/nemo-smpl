@@ -45,6 +45,10 @@ Run `nemo .` to open the terminal's current directory, including when Nemo is
 already running. Relative paths are resolved in the invoking terminal, not
 the existing Nemo process. Use `nemo ..` for the parent directory or
 `nemo "/path/with spaces"` for a specific folder.
+Interactive terminal launches return the shell prompt immediately, including
+the first launch. Use `nemo --foreground .` to keep Nemo attached for debugging.
+Version, help, quit, and debug commands retain their foreground behavior, as do
+launches without an interactive terminal. Diagnostic output remains on stderr.
 
 ### Arch Linux / smplOS
 
