@@ -73,6 +73,7 @@ sudo apt-get install -f
 ```bash
 git clone https://github.com/KonTy/nemo.git
 cd nemo
+npm ci --prefix data/mermaid --ignore-scripts
 meson setup build --prefix=/usr -Dtracker=false
 ninja -C build
 sudo ninja -C build install

@@ -85,6 +85,13 @@ jobs:
           runuser -u builder -- sh -c \
             'cd "$1" && dpkg-buildpackage -us -uc -b' sh "$BUILD_ROOT/source"
 
+          NEMO_DEB=$(find "$BUILD_ROOT" -maxdepth 1 -name 'nemo_*_amd64.deb' -print -quit)
+          test -n "$NEMO_DEB"
+          dpkg-deb --fsys-tarfile "$NEMO_DEB" | tar -tf - > "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/@mermaid-js/mermaid-cli/src/cli\.js$' "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/mermaid/package\.json$' "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/puppeteer/package\.json$' "$BUILD_ROOT/nemo-package-files"
+
           mkdir -p debian-build
           cp projectm-debian/*.deb projectm-debian/libprojectM-*.tar.gz debian-build/
           cp "$BUILD_ROOT"/nemo_*_amd64.deb "debian-build/nemo-smpl_${VERSION}_amd64.deb"
