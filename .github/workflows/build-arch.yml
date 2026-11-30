@@ -77,7 +77,7 @@ jobs:
                 gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
                 pango gobject-introspection libgsf python zstd \
                 dbus xorg-server-xvfb xorg-xauth libarchive sqlite libisofs libisoburn \
-                md4c poppler-glib mupdf-tools bubblewrap
+                md4c poppler-glib mupdf-tools bubblewrap nodejs npm chromium
 
               BUILD_UID=$(stat -c %u /src)
               if [ "$BUILD_UID" -eq 0 ]; then
@@ -85,6 +85,7 @@ jobs:
                 exit 1
               fi
               useradd -m -u "$BUILD_UID" builder
+              runuser -u builder -- npm ci --prefix data/mermaid --ignore-scripts --no-audit --no-fund
 
               runuser -u builder -- meson setup build \
                 --prefix=/usr \
@@ -126,6 +127,7 @@ jobs:
             json-glib libexif libx11 libxmlb pango python python-cairo
             python-gobject xapp gstreamer gst-plugins-base gst-plugins-good
             webp-pixbuf-loader libraw md4c poppler-glib mupdf-tools bubblewrap libarchive sqlite libisofs
+            nodejs chromium systemd
           )
           provides=(nemo)
           conflicts=(nemo)

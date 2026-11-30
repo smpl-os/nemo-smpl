@@ -1,0 +1,10 @@
+{
+  "name": "nemo-mermaid-renderer",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Offline Mermaid rendering dependencies for Nemo document previews",
+  "dependencies": {
+    "@mermaid-js/mermaid-cli": "11.17.1",
+    "puppeteer": "24.31.0"
+  }
+}

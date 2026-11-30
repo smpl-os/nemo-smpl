@@ -50,6 +50,8 @@ Build-Depends:
  libwayland-dev,
  meson,
  mupdf-tools,
+ nodejs (>= 20),
+ npm,
  python3,
  python3-gi,
  x11proto-core-dev,
@@ -110,6 +112,9 @@ Architecture: any
 Pre-Depends: ${misc:Pre-Depends}
 Depends:
  bubblewrap,
+ chromium,
+ nodejs (>= 20),
+ systemd,
  cinnamon-desktop-data (>= 4.8.0),
  cinnamon-l10n,
  desktop-file-utils (>= 0.7),

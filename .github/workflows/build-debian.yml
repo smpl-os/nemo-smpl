@@ -48,7 +48,8 @@ jobs:
             python3 python3-gi x11proto-dev \
             dbus-daemon xvfb xauth libarchive-dev libarchive-tools libsqlite3-dev \
             libisofs-dev xorriso \
-            libmd4c-dev libmd4c-html0-dev libpoppler-glib-dev mupdf-tools bubblewrap
+            libmd4c-dev libmd4c-html0-dev libpoppler-glib-dev mupdf-tools bubblewrap \
+            nodejs npm chromium
 
       - name: Build Debian package
         run: |
@@ -66,6 +67,7 @@ jobs:
           BUILD_ROOT=$(mktemp -d "$(dirname "$PWD")/nemo-debian-build.XXXXXX")
           cp -a . "$BUILD_ROOT/source"
           chown -R builder:builder "$BUILD_ROOT"
+          runuser -u builder -- npm ci --prefix "$BUILD_ROOT/source/data/mermaid" --ignore-scripts --no-audit --no-fund
           runuser -u builder -- sh -c \
             'cd "$1" && dpkg-buildpackage -us -uc -b' sh "$BUILD_ROOT/source"
 

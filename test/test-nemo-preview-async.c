@@ -686,6 +686,10 @@ test_quick_rich_document (void)
 	char *path = g_build_filename (directory, "book.md", NULL);
 	char *other_path = g_build_filename (directory, "next.txt", NULL);
 	GString *markdown = g_string_new ("# Native document preview\n");
+	g_autofree char *manager = g_strdup_printf ("/run/user/%u/systemd/private", (unsigned) getuid ());
+	if (g_file_test (manager, G_FILE_TEST_EXISTS) &&
+	    g_file_test (NEMO_MERMAID_BROWSER_PATH, G_FILE_TEST_IS_EXECUTABLE))
+		g_string_append (markdown, "\n```mermaid\nflowchart LR\nA[Grid] --> B[Loads]\n```\n");
 	for (guint i = 0; i < 48; i++)
 		g_string_append_printf (markdown, "\n\n## Section %u\n\n"
 			"Readable native document content with **bold words**, tables and paging.\n\n"
@@ -711,6 +715,28 @@ test_quick_rich_document (void)
 		g_assert_no_error (result.error);
 		g_assert_true (preview->document_ready);
 		g_assert_cmpuint (nemo_document_viewer_get_page_count (preview->document_viewer), >, 1);
+		GList *children = gtk_container_get_children (GTK_CONTAINER (preview->document_viewer));
+		GtkWidget *scroll = NULL;
+		for (GList *item = children; item; item = item->next)
+			if (GTK_IS_SCROLLED_WINDOW (item->data))
+				scroll = item->data;
+		g_list_free (children);
+		g_assert_nonnull (scroll);
+		GtkWidget *drawing = gtk_bin_get_child (GTK_BIN (gtk_bin_get_child (GTK_BIN (scroll))));
+		int width, enlarged;
+		gtk_widget_get_size_request (drawing, &width, NULL);
+		GdkEventScroll wheel = { .type = GDK_SCROLL, .state = GDK_CONTROL_MASK,
+		                        .direction = GDK_SCROLL_UP };
+		gboolean handled = FALSE;
+		g_signal_emit_by_name (drawing, "scroll-event", &wheel, &handled);
+		g_assert_true (handled);
+		gtk_widget_get_size_request (drawing, &enlarged, NULL);
+		g_assert_cmpint (enlarged, >, width);
+		wheel.direction = GDK_SCROLL_DOWN;
+		g_signal_emit_by_name (scroll, "scroll-event", &wheel, &handled);
+		g_assert_true (handled);
+		gtk_widget_get_size_request (drawing, &enlarged, NULL);
+		g_assert_cmpint (ABS (enlarged - width), <=, 1);
 		gtk_widget_grab_focus (preview->next_button);
 		GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = GDK_KEY_Page_Down };
 		for (guint i = 0; i < 12 && nemo_document_viewer_get_page (preview->document_viewer) == 0; i++) {

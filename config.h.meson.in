@@ -70,3 +70,5 @@
 #mesondefine HAVE_X11_XF86KEYSYM_H
 
 #mesondefine ENABLE_TRACKER
+#mesondefine NEMO_MERMAID_INSTALL_PATH
+#mesondefine NEMO_MERMAID_BROWSER_PATH
