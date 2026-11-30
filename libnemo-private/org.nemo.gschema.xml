@@ -419,8 +419,28 @@
     </key>
     <key name="remember-document-position" type="b">
       <default>true</default>
-      <summary>Remember the reading position in document previews</summary>
-      <description>If set to true, Nemo remembers the page and scroll position of documents opened in Quick Preview or the preview pane, and returns to it the next time the same document is previewed. Positions are discarded when the document changes on disk.</description>
+      <summary>Remember reading and playback positions in previews</summary>
+      <description>If set to true, Nemo remembers document pages and scroll positions in Quick Preview and the preview pane, and audio/video playback positions in Quick Preview. Reopening the same file returns to its saved position. Positions are discarded when the file changes on disk.</description>
+    </key>
+    <key name="media-player-normalize" type="b">
+      <default>false</default>
+      <summary>Normalize media player loudness to -16 LUFS</summary>
+      <description>Optional cached whole-track normalization before player volume, constrained by a -1 dBTP ceiling without compression. Uncached local files play at original level; background analysis is applied on subsequent plays only. Original media is unchanged. New players restore this choice independently.</description>
+    </key>
+    <key name="media-player-volume" type="d">
+      <range min="0.0" max="1.0"/>
+      <default>1.0</default>
+      <summary>Last media player volume</summary>
+      <description>Initial volume for new media player windows. Changes do not affect other open players.</description>
+    </key>
+    <key name="media-player-muted" type="b">
+      <default>false</default>
+      <summary>Last media player mute setting</summary>
+    </key>
+    <key name="media-player-visual" type="s">
+      <default>'off'</default>
+      <summary>Last media player visualization</summary>
+      <description>Stable visualization identifier, off, or automatic. New players restore this choice, including after Nemo restarts.</description>
     </key>
     <key name="ignore-view-metadata" type="b">
       <default>false</default>
@@ -1165,6 +1185,10 @@
       <default>'&lt;Control&gt;Right'</default>
       <summary>Next file in Quick Preview</summary>
     </key>
+    <key name="quick-preview-playlist" type="s">
+      <default>'&lt;Control&gt;l'</default>
+      <summary>Show or hide the media player's directory playlist</summary>
+    </key>
 
     <key name="preview-scroll-up" type="s">
       <default>'&lt;Alt&gt;Page_Up'</default>
@@ -1327,16 +1351,20 @@
       <summary>Pin or unpin file</summary>
     </key>
     <key name="trash" type="s">
-      <default>'Delete'</default>
+      <default>'F8'</default>
       <summary>Move to trash</summary>
     </key>
     <key name="trash-alt" type="s">
-      <default>''</default>
+      <default>'Delete'</default>
       <summary>Move to trash (alternate)</summary>
     </key>
     <key name="delete-permanently" type="s">
       <default>'&lt;Shift&gt;Delete'</default>
       <summary>Delete permanently</summary>
+    </key>
+    <key name="delete-permanently-alt" type="s">
+      <default>'&lt;Shift&gt;F8'</default>
+      <summary>Delete permanently (alternate)</summary>
     </key>
     <key name="copy-to-other-pane" type="s">
       <default>''</default>
@@ -1367,6 +1395,10 @@
     <key name="copy" type="s">
       <default>'&lt;Control&gt;c'</default>
       <summary>Copy files</summary>
+    </key>
+    <key name="copy-path" type="s">
+      <default>'&lt;Control&gt;&lt;Shift&gt;Return'</default>
+      <summary>Copy full file paths as text</summary>
     </key>
     <key name="paste" type="s">
       <default>'&lt;Control&gt;v'</default>

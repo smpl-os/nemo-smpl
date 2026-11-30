@@ -46,7 +46,15 @@ Double Commander-style instant file viewer:
 - **Filename footer**: the current filename stays visible at the bottom, including fullscreen
 - **File information (I)**: toggle file and available camera metadata, with an OpenStreetMap location map when GPS coordinates exist (uncached tiles require network access)
 - **Media information**: original image/video dimensions and aspect ratio; audio/video duration, codecs, stream bit rates, average overall bit rate, frame rate, sample rate and channels when available. Shared with the preview pane; GPS remains available for geotagged JPEG and supported RAW photos.
-- Escape to dismiss; singleton window reused across invocations
+- Escape to dismiss; documents/images reuse the preview window, while each F3 media activation opens a taskbar-visible player. Closing a file-manager window stops its own players, without affecting other windows' players or active file transfers
+- **Media playlist**: Ctrl+L toggles current-directory audio/video tracks; previous/next buttons and Ctrl+Left/Right, audible autoplay, automatic next track, and Delete-to-Trash using the existing confirmation/error workflow
+- **Audiobook speeds**: 0.5x through 3x, including 2x and 3x, with pitch preservation; each player retains its rate across tracks and seeks
+- **Player volume**: independent 0–100% slider beside mute, including fullscreen; volume/mute are restored across player windows and process restarts without changing existing players
+- **Loudness normalization**: optional cached -16 LUFS gain before user volume, with a -1 dBTP ceiling and no compression. Uncached tracks play immediately at their original level while a single low-priority worker analyzes them for subsequent plays
+- **Playlist following**: Ctrl+L reveals the playing row; Ctrl+Left/Right updates the playlist cursor, selection, and scroll position
+- **Music visualization**: persistent named dropdown with fixed effects or explicit Automatic rotation; twelve original projectM presets, six licensed modern shader presets, stereo FFT bars, scrolling stereo spectrograms and reactive digital rain on opaque black. Bounded background rendering, reduced-animation support and flashing-effects warning. Optional quiet 200/240 Hz binaural tones remain off by default, without medical claims
+- **Procedural flight**: Stellar Voyage's stars and planets and Earthflight's mountains, sandy shores, forests, and lakes are generated native 3D scenes, not videos. Hidden, minimized, and fully covered visualizations suspend rendering and PCM analysis without stopping audio; visible unfocused players keep moving
+- **Player display**: fullscreen with hover transport; Escape exits fullscreen first. Native-alpha backgrounds and letterboxing preserve opaque foregrounds, without whole-window opacity
 - Split view moved to Ctrl+F3
 - File-pane and right-preview dividers use a theme-aware 1-pixel line with a wider invisible resize target
 - Modular architecture: `NemoImageViewer`, `NemoPreviewDetails`, `NemoPagedViewer`, `NemoDocumentViewer`, `NemoPreviewUtils` shared between sidebar pane and quick preview
@@ -149,10 +157,28 @@ Double Commander-style instant file viewer:
 
 ### Disk Usage Overview
 
+- Full-page **Dashboard / Heatmap** toggle preserves the donut/Pareto dashboard
+  and adds a native, file-type-colored treemap for a selected mounted volume.
+  Tile areas represent file sizes; small items are grouped visually without
+  dropping their bytes. Folder zoom, path/size tooltips, keyboard navigation,
+  and opening a file's containing folder are read-only.
+- The full hierarchy is collected only when Heatmap is selected, on a dedicated
+  low-priority worker. Leaving the heatmap cancels unfinished work; completed
+  snapshots are retained until **Measure Again** or an Overview refresh.
 - Interactive Pareto charts for each mounted volume
 - Deep directory scan with top offenders list
 - Side-by-side layout (chart + list) with bookmark/anchor navigation
 - Background cache with periodic refresh
+- Overview scans run to completion in the background rather than stopping at a
+  time limit and presenting an unfinished ranking as final. Unreadable contents
+  are marked as an incomplete scan, including in cached results.
+- Totals measure scanned file sizes, not the sum of overlapping ranked parents
+  and children. Scans include hidden contents, do not follow symbolic links, and
+  stay on the selected filesystem; other mounted filesystems are scanned
+  separately. File-size totals can differ from filesystem space used by metadata,
+  snapshots, compression, sparse files, and inaccessible contents.
+- F3 folder analysis retains its short scan budget but explicitly labels
+  time-limited results as incomplete.
 
 ### smplOS Live Theming
 

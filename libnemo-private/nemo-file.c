@@ -901,6 +901,7 @@ finalize (GObject *object)
 	g_clear_pointer (&file->details->group, g_ref_string_release);
 	g_free (file->details->selinux_context);
 	g_free (file->details->description);
+	g_free (file->details->deep_count_error);
 	g_free (file->details->activation_uri);
 	g_clear_object (&file->details->custom_icon);
 
@@ -5984,9 +5985,23 @@ nemo_file_calculate_directory_size (NemoFile *file)
 	file->details->show_calculated_size = TRUE;
 	file->details->calculated_size_pending = TRUE;
 	nemo_file_recompute_deep_counts (file);
-	nemo_file_changed (file);
 	nemo_file_call_when_ready (file, NEMO_FILE_ATTRIBUTE_DEEP_COUNTS,
 				   calculated_size_ready, nemo_file_ref (file));
+	nemo_file_changed (file);
+}
+
+void
+nemo_file_cancel_directory_size (NemoFile *file)
+{
+	g_return_if_fail (NEMO_IS_FILE (file));
+	if (!file->details->calculated_size_pending)
+		return;
+	nemo_file_cancel_call_when_ready (file, calculated_size_ready, file);
+	file->details->calculated_size_pending = FALSE;
+	file->details->show_calculated_size = FALSE;
+	nemo_file_changed (file);
+	/* Release the reference held by the cancelled completion callback. */
+	nemo_file_unref (file);
 }
 
 static char *
@@ -9250,6 +9265,12 @@ nemo_file_construct_tooltip (NemoFile *file, NemoFileTooltipFlags flags, gpointe
 
     if (nemo_file_is_directory (file)) {
         guint item_count;
+        if (file->details->show_calculated_size && file->details->deep_count_error != NULL) {
+            nice = g_strdup_printf (_("Size calculation incomplete: %s"),
+                                    file->details->deep_count_error);
+            string = add_line (string, nice, TRUE);
+            g_free (nice);
+        }
         if (nemo_file_get_directory_item_count (file, &item_count, NULL)) {
             gchar *launchpad_sucks = THOU_TO_STR (item_count);
             gchar *count = g_strdup_printf (ngettext ("%s item", "%s items", item_count), launchpad_sucks);

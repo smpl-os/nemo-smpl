@@ -934,6 +934,9 @@ nemo_window_destroy (GtkWidget *object)
 	}
 
 #ifdef NEMO_SMPL
+	/* Finish menu rebuilds before GTK destroys their proxy widgets. */
+	if (window->details->ui_manager != NULL)
+		gtk_ui_manager_ensure_update (window->details->ui_manager);
 	window->details->transfer_area = NULL;
 	window->details->transfer_area_container = NULL;
 	window->details->zen_updating = TRUE;
@@ -1372,6 +1375,14 @@ nemo_window_key_press_event (GtkWidget *widget,
 			return TRUE;
 		}
 #ifdef NEMO_SMPL
+		g_autofree char *copy_path = g_settings_get_string (nemo_keybinding_settings, "copy-path");
+		guint copy_key;
+		GdkModifierType copy_mods;
+		gtk_accelerator_parse (copy_path, &copy_key, &copy_mods);
+		if (copy_key != 0 &&
+		    gdk_keyval_to_lower (event->keyval) == gdk_keyval_to_lower (copy_key) &&
+		    (event->state & gtk_accelerator_get_default_mod_mask ()) == copy_mods)
+			return TRUE;
 		/* Single-line entries may leave Ctrl+Up/Down unhandled. Keep
 		 * editing arrows from falling through to folder navigation. */
 		if ((event->state & gtk_accelerator_get_default_mod_mask ()) == GDK_CONTROL_MASK &&
@@ -1388,14 +1399,39 @@ nemo_window_key_press_event (GtkWidget *widget,
 	    !GTK_IS_EDITABLE (focus_widget) &&
 	    gtk_widget_is_ancestor (focus_widget, GTK_WIDGET (view)) &&
 	    !nemo_view_get_type_jump_active (view) &&
-	    !nemo_view_get_filter_active (view) &&
 	    !NEMO_IS_DESKTOP_WINDOW (window)) {
+		/* TreeView consumes Shift+F8 itself, before ancestor binding sets. */
+		const char *delete_keys[] = { "delete-permanently", "delete-permanently-alt" };
+		for (guint i = 0; i < G_N_ELEMENTS (delete_keys); i++) {
+			g_autofree char *accel = g_settings_get_string (nemo_keybinding_settings, delete_keys[i]);
+			guint key;
+			GdkModifierType mods;
+			gtk_accelerator_parse (accel, &key, &mods);
+			if (key != 0 &&
+			    gdk_keyval_to_lower (event->keyval) == gdk_keyval_to_lower (key) &&
+			    (event->state & gtk_accelerator_get_default_mod_mask ()) == mods) {
+				gboolean handled = FALSE;
+				g_signal_emit_by_name (view, "delete", &handled);
+				if (handled)
+					return TRUE;
+			}
+		}
+		g_autofree char *copy_path = g_settings_get_string (nemo_keybinding_settings, "copy-path");
+		guint copy_key;
+		GdkModifierType copy_mods;
+		gtk_accelerator_parse (copy_path, &copy_key, &copy_mods);
+		if (copy_key != 0 &&
+		    gdk_keyval_to_lower (event->keyval) == gdk_keyval_to_lower (copy_key) &&
+		    (event->state & gtk_accelerator_get_default_mod_mask ()) == copy_mods) {
+			nemo_view_copy_paths (view);
+			return TRUE;
+		}
 		g_autofree char *accel = g_settings_get_string (nemo_keybinding_settings,
 							      "calculate-directory-sizes");
 		guint key;
 		GdkModifierType mods;
 		gtk_accelerator_parse (accel, &key, &mods);
-		if (key != 0 &&
+		if (!nemo_view_get_filter_active (view) && key != 0 &&
 		    gdk_keyval_to_lower (event->keyval) == gdk_keyval_to_lower (key) &&
 		    (event->state & gtk_accelerator_get_default_mod_mask ()) == mods &&
 		    nemo_view_calculate_directory_sizes (view))

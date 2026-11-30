@@ -17,17 +17,16 @@
 
 #include <glib/gi18n.h>
 #include <gio/gio.h>
-#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
+#include <libnemo-private/nemo-file-utilities.h>
 
 #include "nemo-window-slot.h"
 #include "nemo-window.h"
 #include "nemo-dir-analyzer.h"
+#include "nemo-disk-treemap.h"
 #include "nemo-style-utilities.h"
 
 /* ── Donut layout ──────────────────────────────────────────────── */
@@ -38,36 +37,7 @@
 
 /* ── Scan budgets & cache ───────────────────────────────────────── */
 #define CACHE_RESCAN_SECS  120   /* background cache refresh period */
-#define SCAN_TIME_BUDGET_MS_UI     12000 /* per-volume interactive budget */
-#define SCAN_TIME_BUDGET_MS_CACHE   8000 /* per-volume cache refresh budget */
 #define LAZY_CACHE_DELAY_MS         150  /* let UI render before scanning */
-
-/* ── I/O priority helpers (Linux) ──────────────────────────────── */
-#ifdef __linux__
-#include <sched.h>
-#ifndef IOPRIO_WHO_THREAD
-#define IOPRIO_WHO_THREAD  1
-#endif
-#ifndef IOPRIO_CLASS_IDLE
-#define IOPRIO_CLASS_IDLE  3
-#endif
-#define IOPRIO_PRIO_VALUE(class, data) (((class) << 13) | (data))
-static inline void
-set_thread_low_priority (void)
-{
-	/* Idle I/O class: only use disk when nobody else needs it */
-	if (syscall (SYS_ioprio_set, IOPRIO_WHO_THREAD, 0,
-	             IOPRIO_PRIO_VALUE (IOPRIO_CLASS_IDLE, 0)) == -1) {
-		g_warning ("Could not lower disk overview I/O priority: %s", g_strerror (errno));
-	}
-	errno = 0;
-	if (nice (19) == -1 && errno != 0) {
-		g_warning ("Could not lower disk overview CPU priority: %s", g_strerror (errno));
-	}
-}
-#else
-static inline void set_thread_low_priority (void) { }
-#endif
 
 /* ── Per-volume data ───────────────────────────────────────────── */
 typedef struct {
@@ -90,6 +60,7 @@ typedef struct {
 	char         *mount_path;
 	int           colour_idx;
 	GArray       *deep;     /* full-depth top offenders          */
+	NemoDirScanStats stats;
 } ScanResult;
 
 /* ── Data passed to the background scan thread ─────────────────── */
@@ -107,6 +78,7 @@ typedef struct {
 	char   *mount_path;
 	int     colour_idx;
 	GArray *deep;
+	NemoDirScanStats stats;
 	gint64  updated_msec;
 } CachedVolumeResult;
 
@@ -131,6 +103,14 @@ struct _NemoOverview {
 	GtkWidget    *flow_box;
 	GtkWidget    *pareto_sep;
 	GtkWidget    *pareto_box;
+	GtkWidget    *stack;
+	GtkWidget    *dashboard;
+	GtkWidget    *volume_combo;
+	GtkWidget    *heatmap_empty;
+	NemoDiskTreemap *treemap;
+	gboolean      syncing_volumes;
+	gboolean      heatmap_needs_refresh;
+	gboolean      destroyed;
 	GArray       *volumes;
 	GCancellable *scan_cancel;
 	char         *current_anchor;  /* bookmarked volume mount_path */
@@ -301,9 +281,10 @@ scan_cache_lookup_copy (const char *mount_path, ScanResult *sr)
 
 	g_mutex_lock (&g_scan_cache_lock);
 	cv = g_scan_cache != NULL ? g_hash_table_lookup (g_scan_cache, mount_path) : NULL;
-	if (cv != NULL && cv->deep != NULL && cv->deep->len > 0) {
+	if (cv != NULL) {
 		sr->deep = nemo_dir_entry_array_dup (cv->deep);
-		ok = (sr->deep != NULL && sr->deep->len > 0);
+		sr->stats = cv->stats;
+		ok = TRUE;
 	}
 	g_mutex_unlock (&g_scan_cache_lock);
 
@@ -314,11 +295,12 @@ static void
 scan_cache_store (const char *volume_name,
                   const char *mount_path,
                   int colour_idx,
-                  GArray *deep)
+                  GArray *deep,
+                  const NemoDirScanStats *stats)
 {
 	CachedVolumeResult *cv;
 
-	if (mount_path == NULL || deep == NULL)
+	if (mount_path == NULL)
 		return;
 
 	scan_cache_init_once ();
@@ -328,6 +310,7 @@ scan_cache_store (const char *volume_name,
 	cv->mount_path = g_strdup (mount_path);
 	cv->colour_idx = colour_idx;
 	cv->deep = nemo_dir_entry_array_dup (deep);
+	cv->stats = *stats;
 	cv->updated_msec = g_get_monotonic_time () / 1000;
 
 	g_mutex_lock (&g_scan_cache_lock);
@@ -780,7 +763,6 @@ pareto_idle_cb (gpointer data)
 	GtkWidget *heading;
 	NemoDirAnalyzer *analyzer;
 	char *heading_text;
-	gboolean have_deep;
 
 	if (g_cancellable_is_cancelled (sr->cancel)) {
 		g_object_unref (sr->self);
@@ -789,17 +771,10 @@ pareto_idle_cb (gpointer data)
 	}
 
 	self = sr->self;
-	have_deep = (sr->deep != NULL && sr->deep->len > 0);
 	overview_scan_debug_log ("ui result: volume='%s' mount='%s' entries=%u",
 	                         sr->volume_name,
 	                         sr->mount_path,
 	                         sr->deep != NULL ? sr->deep->len : 0);
-
-	if (!have_deep) {
-		g_object_unref (sr->self);
-		scan_result_free (sr);
-		return G_SOURCE_REMOVE;
-	}
 
 	ensure_pareto_section_visible (self);
 	remove_pareto_mount_box (self, sr->mount_path);
@@ -841,7 +816,8 @@ pareto_idle_cb (gpointer data)
 	/* ── NemoDirAnalyzer shows chart + ranked list ── */
 	analyzer = nemo_dir_analyzer_new ();
 	nemo_dir_analyzer_set_entries (analyzer, sr->deep,
-	                               sr->volume_name, sr->colour_idx);
+	                               sr->volume_name, sr->colour_idx,
+	                               &sr->stats);
 	gtk_box_pack_start (GTK_BOX (volume_box),
 	                    GTK_WIDGET (analyzer), FALSE, FALSE, 0);
 	gtk_widget_show (GTK_WIDGET (analyzer));
@@ -862,13 +838,14 @@ scan_thread_func (gpointer data)
 	ScanThreadData *td = data;
 	guint i;
 
-	set_thread_low_priority ();
+	nemo_thread_set_background_priority ();
 
 	for (i = 0; i < td->n_volumes; i++) {
 		GArray *deep;
 		ScanResult *sr;
 		gint64 started_us;
 		gint64 elapsed_ms;
+		NemoDirScanStats stats;
 
 		if (g_cancellable_is_cancelled (td->cancel))
 			break;
@@ -880,12 +857,11 @@ scan_thread_func (gpointer data)
 
 		deep = nemo_dir_scan_collect_top (td->mount_paths[i],
 		                                  td->cancel,
-		                                  SCAN_TIME_BUDGET_MS_UI,
-		                                  NULL);
+		                                  0, &stats);
 
 		elapsed_ms = (g_get_monotonic_time () - started_us) / 1000;
 
-		if (deep == NULL || g_cancellable_is_cancelled (td->cancel)) {
+		if (g_cancellable_is_cancelled (td->cancel)) {
 			overview_scan_debug_log ("scan cancelled/failed: mount='%s' elapsed=%" G_GINT64_FORMAT "ms",
 			                         td->mount_paths[i],
 			                         elapsed_ms);
@@ -897,7 +873,7 @@ scan_thread_func (gpointer data)
 		scan_cache_store (td->volume_names[i],
 		                  td->mount_paths[i],
 		                  td->colour_idxs[i],
-		                  deep);
+		                  deep, &stats);
 
 		sr = g_new0 (ScanResult, 1);
 		sr->self        = g_object_ref (td->self);
@@ -906,10 +882,11 @@ scan_thread_func (gpointer data)
 		sr->mount_path  = g_strdup (td->mount_paths[i]);
 		sr->colour_idx  = td->colour_idxs[i];
 		sr->deep        = deep;
+		sr->stats       = stats;
 
 		overview_scan_debug_log ("scan done: mount='%s' entries=%u elapsed=%" G_GINT64_FORMAT "ms",
 		                         td->mount_paths[i],
-		                         deep->len,
+		                         deep != NULL ? deep->len : 0,
 		                         elapsed_ms);
 
 		g_idle_add (pareto_idle_cb, sr);
@@ -1000,10 +977,11 @@ cache_scan_thread_func (gpointer data)
 	CacheScanJob *job = data;
 	guint i;
 
-	set_thread_low_priority ();
+	nemo_thread_set_background_priority ();
 
 	for (i = 0; i < job->n_volumes; i++) {
 		GArray *deep;
+		NemoDirScanStats stats;
 
 		if (g_scan_cache_cancel != NULL &&
 		    g_cancellable_is_cancelled (g_scan_cache_cancel))
@@ -1011,23 +989,19 @@ cache_scan_thread_func (gpointer data)
 
 		deep = nemo_dir_scan_collect_top (job->mount_paths[i],
 		                                  g_scan_cache_cancel,
-		                                  SCAN_TIME_BUDGET_MS_CACHE,
-		                                  NULL);
-
-		if (deep == NULL)
-			continue;
+		                                  0, &stats);
 
 		if (g_scan_cache_cancel != NULL &&
 		    g_cancellable_is_cancelled (g_scan_cache_cancel)) {
-			g_array_unref (deep);
+			g_clear_pointer (&deep, g_array_unref);
 			break;
 		}
 
 		scan_cache_store (job->volume_names[i],
 		                  job->mount_paths[i],
 		                  job->colour_idxs[i],
-		                  deep);
-		g_array_unref (deep);
+		                  deep, &stats);
+		g_clear_pointer (&deep, g_array_unref);
 	}
 
 	g_mutex_lock (&g_scan_cache_lock);
@@ -1217,6 +1191,91 @@ rebuild_ui (NemoOverview *self)
 
 /* ── Public API ────────────────────────────────────────────────── */
 
+static void
+heatmap_ensure_scan (NemoOverview *self)
+{
+	if (self->destroyed)
+		return;
+	const char *path = gtk_combo_box_get_active_id (GTK_COMBO_BOX (self->volume_combo));
+	if (self->syncing_volumes || path == NULL ||
+	    g_strcmp0 (gtk_stack_get_visible_child_name (GTK_STACK (self->stack)), "heatmap") != 0)
+		return;
+	if (self->heatmap_needs_refresh ||
+	    g_strcmp0 (path, nemo_disk_treemap_get_path (self->treemap)) != 0 ||
+	    (!nemo_disk_treemap_has_result (self->treemap) &&
+	     !nemo_disk_treemap_is_loading (self->treemap))) {
+		nemo_disk_treemap_scan (self->treemap, path);
+		self->heatmap_needs_refresh = FALSE;
+	}
+}
+
+static void
+heatmap_volume_changed (GtkComboBox *combo, NemoOverview *self)
+{
+	heatmap_ensure_scan (self);
+}
+
+static void
+overview_page_changed (GObject *stack, GParamSpec *pspec, NemoOverview *self)
+{
+	if (self->destroyed)
+		return;
+	if (g_strcmp0 (gtk_stack_get_visible_child_name (GTK_STACK (stack)), "heatmap") == 0)
+		heatmap_ensure_scan (self);
+	else
+		nemo_disk_treemap_cancel (self->treemap);
+}
+
+static void
+heatmap_sync_volumes (NemoOverview *self)
+{
+	g_autofree char *selected = g_strdup (gtk_combo_box_get_active_id (GTK_COMBO_BOX (self->volume_combo)));
+	self->syncing_volumes = TRUE;
+	gtk_combo_box_text_remove_all (GTK_COMBO_BOX_TEXT (self->volume_combo));
+	for (guint i = 0; i < self->volumes->len; i++) {
+		VolumeInfo *volume = &g_array_index (self->volumes, VolumeInfo, i);
+		g_autofree char *name = g_filename_display_name (volume->name);
+		g_autofree char *path = g_filename_display_name (volume->mount_path);
+		g_autofree char *label = g_strdup_printf ("%s (%s)", name, path);
+		gtk_combo_box_text_append (GTK_COMBO_BOX_TEXT (self->volume_combo), volume->mount_path, label);
+	}
+	if (!gtk_combo_box_set_active_id (GTK_COMBO_BOX (self->volume_combo), selected != NULL ? selected : "/"))
+		gtk_combo_box_set_active (GTK_COMBO_BOX (self->volume_combo), self->volumes->len > 0 ? 0 : -1);
+	gtk_widget_set_sensitive (self->volume_combo, self->volumes->len > 0);
+	gtk_widget_set_visible (GTK_WIDGET (self->treemap), self->volumes->len > 0);
+	gtk_widget_set_visible (self->heatmap_empty, self->volumes->len == 0);
+	if (self->volumes->len == 0)
+		nemo_disk_treemap_cancel (self->treemap);
+	self->syncing_volumes = FALSE;
+	heatmap_ensure_scan (self);
+}
+
+static void
+heatmap_open_location (NemoDiskTreemap *treemap, GFile *file, gboolean directory, NemoOverview *self)
+{
+	if (self->destroyed)
+		return;
+	GtkWidget *toplevel = gtk_widget_get_toplevel (GTK_WIDGET (self));
+	if (!NEMO_IS_WINDOW (toplevel))
+		return;
+	GtkWidget *host = gtk_widget_get_ancestor (GTK_WIDGET (self), NEMO_TYPE_WINDOW_SLOT);
+	NemoWindowSlot *slot = host != NULL ? NEMO_WINDOW_SLOT (host)
+		: nemo_window_get_active_slot (NEMO_WINDOW (toplevel));
+	if (slot == NULL)
+		return;
+	if (host != NULL)
+		nemo_window_slot_make_hosting_pane_active (slot);
+	g_autoptr (GFile) location = directory ? g_object_ref (file) : g_file_get_parent (file);
+	if (directory) {
+		nemo_window_slot_open_location (slot, location, 0);
+	} else {
+		NemoFile *selected_file = nemo_file_get (file);
+		GList *selection = g_list_prepend (NULL, selected_file);
+		nemo_window_slot_open_location_full (slot, location, 0, selection, NULL, NULL);
+		nemo_file_list_free (selection);
+	}
+}
+
 static gboolean
 lazy_cache_start_cb (gpointer data)
 {
@@ -1250,6 +1309,8 @@ nemo_overview_refresh (NemoOverview *self)
 	gather_volumes (self);
 	rebuild_ui (self);
 	start_background_scan (self);
+	self->heatmap_needs_refresh = TRUE;
+	heatmap_sync_volumes (self);
 }
 
 /* ── GObject boilerplate ───────────────────────────────────────── */
@@ -1268,6 +1329,18 @@ nemo_overview_dispose (GObject *obj)
 }
 
 static void
+nemo_overview_destroy (GtkWidget *widget)
+{
+	NemoOverview *self = NEMO_OVERVIEW (widget);
+	self->destroyed = TRUE;
+	if (self->scan_cancel != NULL) {
+		g_cancellable_cancel (self->scan_cancel);
+		g_clear_object (&self->scan_cancel);
+	}
+	GTK_WIDGET_CLASS (nemo_overview_parent_class)->destroy (widget);
+}
+
+static void
 nemo_overview_finalize (GObject *obj)
 {
 	NemoOverview *self = NEMO_OVERVIEW (obj);
@@ -1282,6 +1355,7 @@ nemo_overview_class_init (NemoOverviewClass *klass)
 	GObjectClass *oclass = G_OBJECT_CLASS (klass);
 	oclass->dispose  = nemo_overview_dispose;
 	oclass->finalize = nemo_overview_finalize;
+	GTK_WIDGET_CLASS (klass)->destroy = nemo_overview_destroy;
 }
 
 static void
@@ -1294,6 +1368,40 @@ nemo_overview_init (NemoOverview *self)
 	                                GTK_POLICY_AUTOMATIC);
 
 	self->main_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+	self->stack = gtk_stack_new ();
+	gtk_stack_set_hhomogeneous (GTK_STACK (self->stack), TRUE);
+	gtk_stack_set_vhomogeneous (GTK_STACK (self->stack), FALSE);
+	GtkWidget *switcher = gtk_stack_switcher_new ();
+	gtk_stack_switcher_set_stack (GTK_STACK_SWITCHER (switcher), GTK_STACK (self->stack));
+	gtk_widget_set_halign (switcher, GTK_ALIGN_CENTER);
+	gtk_widget_set_margin_top (switcher, 12);
+	gtk_widget_set_margin_bottom (switcher, 8);
+	gtk_box_pack_start (GTK_BOX (self->main_box), switcher, FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (self->main_box), self->stack, TRUE, TRUE, 0);
+	self->dashboard = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+	gtk_stack_add_titled (GTK_STACK (self->stack), self->dashboard, "dashboard", _("Dashboard"));
+	GtkWidget *heatmap = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+	gtk_widget_set_margin_start (heatmap, 16);
+	gtk_widget_set_margin_end (heatmap, 16);
+	gtk_widget_set_margin_bottom (heatmap, 16);
+	GtkWidget *volume_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+	GtkWidget *volume_label = gtk_label_new_with_mnemonic (_("_Volume:"));
+	self->volume_combo = gtk_combo_box_text_new ();
+	gtk_label_set_mnemonic_widget (GTK_LABEL (volume_label), self->volume_combo);
+	gtk_box_pack_start (GTK_BOX (volume_row), volume_label, FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (volume_row), self->volume_combo, TRUE, TRUE, 0);
+	gtk_box_pack_start (GTK_BOX (heatmap), volume_row, FALSE, FALSE, 0);
+	self->treemap = NEMO_DISK_TREEMAP (nemo_disk_treemap_new ());
+	gtk_widget_show_all (GTK_WIDGET (self->treemap));
+	gtk_widget_set_no_show_all (GTK_WIDGET (self->treemap), TRUE);
+	self->heatmap_empty = gtk_label_new (_("No mounted volumes found."));
+	gtk_widget_set_no_show_all (self->heatmap_empty, TRUE);
+	gtk_box_pack_start (GTK_BOX (heatmap), self->heatmap_empty, FALSE, FALSE, 24);
+	gtk_box_pack_start (GTK_BOX (heatmap), GTK_WIDGET (self->treemap), TRUE, TRUE, 0);
+	gtk_stack_add_titled (GTK_STACK (self->stack), heatmap, "heatmap", _("Heatmap"));
+	g_signal_connect (self->stack, "notify::visible-child-name", G_CALLBACK (overview_page_changed), self);
+	g_signal_connect (self->volume_combo, "changed", G_CALLBACK (heatmap_volume_changed), self);
+	g_signal_connect (self->treemap, "open-location", G_CALLBACK (heatmap_open_location), self);
 
 	/* ── Row 1: donut cards ── */
 	self->flow_box = gtk_flow_box_new ();
@@ -1318,7 +1426,7 @@ nemo_overview_init (NemoOverview *self)
 	gtk_widget_set_margin_bottom (self->flow_box, 12);
 	gtk_widget_set_margin_start (self->flow_box, 24);
 	gtk_widget_set_margin_end (self->flow_box, 24);
-	gtk_box_pack_start (GTK_BOX (self->main_box),
+	gtk_box_pack_start (GTK_BOX (self->dashboard),
 	                    self->flow_box, FALSE, FALSE, 0);
 
 	/* ── Separator ── */
@@ -1328,7 +1436,7 @@ nemo_overview_init (NemoOverview *self)
 	gtk_widget_set_margin_top (self->pareto_sep, 4);
 	gtk_widget_set_margin_bottom (self->pareto_sep, 4);
 	gtk_widget_set_no_show_all (self->pareto_sep, TRUE);
-	gtk_box_pack_start (GTK_BOX (self->main_box),
+	gtk_box_pack_start (GTK_BOX (self->dashboard),
 	                    self->pareto_sep, FALSE, FALSE, 0);
 
 	/* ── Row 2: Pareto charts ── */
@@ -1337,7 +1445,7 @@ nemo_overview_init (NemoOverview *self)
 	gtk_widget_set_margin_end (self->pareto_box, 24);
 	gtk_widget_set_margin_bottom (self->pareto_box, 24);
 	gtk_widget_set_no_show_all (self->pareto_box, TRUE);
-	gtk_box_pack_start (GTK_BOX (self->main_box),
+	gtk_box_pack_start (GTK_BOX (self->dashboard),
 	                    self->pareto_box, FALSE, FALSE, 0);
 
 	viewport = gtk_viewport_new (NULL, NULL);

@@ -150,6 +150,34 @@ nemo_preview_media_create_sink (GError **error)
 	return sink;
 }
 
+gboolean
+nemo_preview_media_decoder_is_safe (GstElementFactory *factory)
+{
+	/* FluidSynth settings initialization probes PortAudio devices and can
+	 * corrupt its global state when concurrent MIDI decoders are created. */
+	return !g_str_equal (gst_plugin_feature_get_name (GST_PLUGIN_FEATURE (factory)), "fluiddec");
+}
+
+static gint
+media_autoplug_select (GstElement *decoder, GstPad *pad, GstCaps *caps,
+		       GstElementFactory *factory, gpointer unused)
+{
+	return nemo_preview_media_decoder_is_safe (factory) ? 0 : 2;
+}
+
+static void
+media_element_setup (GstElement *playbin, GstElement *element, gpointer unused)
+{
+	if (g_signal_lookup ("autoplug-select", G_OBJECT_TYPE (element)) != 0)
+		g_signal_connect (element, "autoplug-select", G_CALLBACK (media_autoplug_select), NULL);
+}
+
+void
+nemo_preview_media_guard_decoders (GstElement *playbin)
+{
+	g_signal_connect (playbin, "element-setup", G_CALLBACK (media_element_setup), NULL);
+}
+
 gchar *
 nemo_preview_media_missing_plugin (GstMessage *message, gboolean is_audio)
 {
@@ -175,6 +203,10 @@ nemo_preview_media_missing_plugin (GstMessage *message, gboolean is_audio)
 		if (gst_caps_is_empty (caps) || gst_caps_is_any (caps))
 			return NULL;
 		name = gst_structure_get_name (gst_caps_get_structure (caps, 0));
+		if (is_audio && (g_str_equal (name, "audio/x-midi-event") ||
+				g_str_equal (name, "audio/midi")))
+			return g_strdup (_("MIDI playback requires a working WildMidi decoder and instrument bank.\n"
+					   "The in-process FluidSynth decoder is disabled because its audio-device initialization can crash Nemo."));
 		if (is_audio ? !g_str_has_prefix (name, "audio/") :
 		    !(g_str_has_prefix (name, "video/") || g_str_has_prefix (name, "image/")))
 			return NULL;
@@ -240,10 +272,11 @@ typedef struct {
 	gboolean finished;
 } MediaState;
 
-/* At most two transitions can block in a backend, with two more pipelines
- * pending. Coalescing avoids a teardown thread/queue entry per keypress. */
+/* Two workers bound blocking backend calls. Throttle new transitions while
+ * four are outstanding, but always accept shutdown of an existing player. */
 static GThreadPool *media_pool;
 static gint media_pipeline_count;
+static gint media_transition_count;
 
 static void
 media_state_free (gpointer data)
@@ -280,6 +313,7 @@ media_state_worker (gpointer data, gpointer unused)
 		if (requested == GST_STATE_NULL) {
 			state->finished = TRUE;
 			state->busy = FALSE;
+			g_atomic_int_add (&media_transition_count, -1);
 			g_mutex_unlock (&state->lock);
 			g_atomic_int_add (&media_pipeline_count, -1);
 			/* The worker owns the last potentially blocking unref. */
@@ -288,6 +322,7 @@ media_state_worker (gpointer data, gpointer unused)
 		}
 		if (state->requested == requested) {
 			state->busy = FALSE;
+			g_atomic_int_add (&media_transition_count, -1);
 			g_mutex_unlock (&state->lock);
 			return;
 		}
@@ -327,7 +362,7 @@ nemo_preview_media_set_state_async (GstElement *pipeline, GstState requested)
 		 * resources to dispose. It needs neither a worker nor a slot. */
 		if (requested == GST_STATE_NULL)
 			return TRUE;
-		if (g_atomic_int_get (&media_pipeline_count) >= 4)
+		if (g_atomic_int_get (&media_transition_count) >= 4)
 			return FALSE;
 		state = g_new0 (MediaState, 1);
 		g_mutex_init (&state->lock);
@@ -342,10 +377,16 @@ nemo_preview_media_set_state_async (GstElement *pipeline, GstState requested)
 		g_mutex_unlock (&state->lock);
 		return requested == GST_STATE_NULL;
 	}
+	if (!state->busy && requested != GST_STATE_NULL &&
+	    g_atomic_int_get (&media_transition_count) >= 4) {
+		g_mutex_unlock (&state->lock);
+		return FALSE;
+	}
 	state->requested = requested;
 	state->stopping = requested == GST_STATE_NULL;
 	if (!state->busy) {
 		state->busy = TRUE;
+		g_atomic_int_inc (&media_transition_count);
 		if (!g_thread_pool_push (media_pool, state, &error)) {
 			g_mutex_unlock (&state->lock);
 			g_debug ("Media preview transition queued without a worker: %s", error->message);

@@ -1,7 +1,7 @@
 # Meson build file
 
 # https://github.com/linuxmint/nemo
-project('nemo', 'c', version : '1.4.87', meson_version : '>=0.64.0')
+project('nemo', 'c', version : '1.4.108', meson_version : '>=0.64.0')
 
 # 1. If the library code has changed at all since last release, then increment revision.
 # 2. If any interfaces have been added, then increment current and set revision to 0.
@@ -99,6 +99,7 @@ libisofs = dependency('libisofs-1',                 version: '>=1.4.0', required
 cinnamon= dependency('cinnamon-desktop',            version: '>=4.8.0')
 gail    = dependency('gail-3.0')
 x11     = dependency('x11')
+xext    = dependency('xext')
 xapp    = dependency('xapp',                        version: '>=2.0.0')
 
 # Facultative dependencies
@@ -164,8 +165,20 @@ if gstreamer_enabled
   gstreamer_video = dependency('gstreamer-video-1.0',  version: '>=1.0')
   gstreamer_app   = dependency('gstreamer-app-1.0',    version: '>=1.0')
   gstreamer_pbutils = dependency('gstreamer-pbutils-1.0', version: '>=1.0')
+  gstreamer_fft = dependency('gstreamer-fft-1.0', version: '>=1.0')
 endif
 conf.set('HAVE_GSTREAMER', gstreamer_enabled)
+
+projectm_enabled = false
+if smpl_features_enabled and gstreamer_enabled
+  ebur128 = dependency('libebur128', version: '>=1.2.6')
+  projectm = dependency('projectM-4', version: '>=4.1', required: get_option('projectm'))
+  projectm_enabled = projectm.found()
+  if projectm_enabled
+    epoxy = dependency('epoxy')
+  endif
+endif
+conf.set('HAVE_PROJECTM', projectm_enabled)
 
 libraw_enabled = get_option('libraw')
 if libraw_enabled

@@ -18,7 +18,7 @@ nemo-smpl
 | Media keyboard shortcuts (play/mute) | ❌ | ✅ |
 | Copy verification by default (SHA-256) | ❌ | ✅ |
 | Preview Pane (Alt+F3) with GPS map | ❌ | ✅ |
-| Disk Usage Overview (Pareto charts) | ❌ | ✅ |
+| Disk Usage Overview (donuts, Pareto charts, heatmap) | ❌ | ✅ |
 | Archive browsing (ZIP/7z/TAR/ISO as folders) | ❌ | ✅ |
 | Configurable keyboard shortcuts | ❌ | ✅ |
 | Theme-aware filename colors and outline icons | ❌ | ✅ |
@@ -39,18 +39,32 @@ the request. Unreadable contents are reported as an incomplete total.
 
 ## Installation
 
+### Opening from a terminal
+
+Run `nemo .` to open the terminal's current directory, including when Nemo is
+already running. Relative paths are resolved in the invoking terminal, not
+the existing Nemo process. Use `nemo ..` for the parent directory or
+`nemo "/path/with spaces"` for a specific folder.
+Interactive terminal launches return the shell prompt immediately, including
+the first launch. Use `nemo --foreground .` to keep Nemo attached for debugging.
+Version, help, quit, and debug commands retain their foreground behavior, as do
+launches without an interactive terminal. Diagnostic output remains on stderr.
+
 ### Arch Linux / smplOS
 
 ```bash
 sudo pacman -S nemo-smpl
 ```
 
-### Debian / Ubuntu
+### Debian / LMDE
 
-Download the `.deb` from [GitHub Releases](https://github.com/KonTy/nemo/releases):
+Download the Nemo packages and matching `libprojectm4` runtime dependency from
+[GitHub Releases](https://github.com/smpl-os/nemo-smpl/releases).
+Published packages target LMDE 7 / Debian 13; older Debian or Ubuntu releases
+may require a source build against their own libraries.
 
 ```bash
-sudo dpkg -i nemo_*.deb
+sudo dpkg -i libprojectm4_*.deb libnemo-extension1_*.deb nemo-smpl-data_*.deb nemo-smpl_*.deb
 sudo apt-get install -f
 ```
 
@@ -172,6 +186,8 @@ original folder/home directory. The selected input is staged privately, with
 size, memory, CPU and time limits. Closing or switching the preview cancels
 the work. An unavailable sandbox or unsupported document produces an error;
 Nemo does not fall back to running the converter unsandboxed.
+Existing PDFs are preserved byte-for-byte before sandboxed Poppler rendering,
+including their embedded Type 3 fonts, instead of being reconverted.
 
 There is **no DRM support**. MOBI support is limited to unencrypted,
 uncompressed/PalmDOC books; HUFF/CDIC, KF8/AZW3, KFX and other unsupported
@@ -194,7 +210,7 @@ another file is previewed, its page and scroll position are saved, and the
 next preview of that document reopens there—in both F3 and the preview pane.
 Positions are stored per file in `~/.config/nemo/document-positions` and are
 discarded automatically when the document changes on disk. Turn this off with
-**Preferences → Preview → Remember the reading position in document previews**.
+**Preferences → Preview → Remember reading and playback positions in previews**.
 
 The divider between file panes—and the right preview pane's resize handle—is
 a theme-colored **1-pixel line** that highlights on hover. Its invisible drag
@@ -206,12 +222,148 @@ F3 and the preview pane use the installed GStreamer decoders, including for
 WebM. Missing video decoders are reported explicitly even when the audio stream
 can play. Loading that does not complete within 30 seconds reports a retryable
 error instead of leaving a black preview indefinitely.
+Release packages include the GStreamer plugin sets needed for VP8, VP9 and AV1
+WebM decoding; corrupt files or unsupported codec variants can still fail.
+
+MIDI playback needs a configured **WildMidi** GStreamer decoder and instrument
+bank. The in-process FluidSynth decoder is excluded from F3, sidebar playback,
+and loudness analysis: its audio-device initialization can abort the whole file
+manager when MIDI decoders run concurrently. Missing MIDI support or instrument
+data is reported as a preview error, without closing Nemo.
 
 Video preview frames are limited to 1920×1080 with their aspect ratio preserved;
 the original file is unchanged. Converted-frame buffering is bounded and preview
 resources are released when switching or closing files. Decoders still need
 their own reference-frame memory, so high-resolution video can use substantial
 memory even in a small preview.
+
+F3 on audio/video opens a **new independent Nemo Media Player window** each time,
+with audible autoplay. Closing a file-manager window also closes the players
+opened from that window; players belonging to other windows keep playing.
+Opening a document or image does not interrupt playback. **Ctrl+L** (configurable in
+Quick Preview shortcuts) shows the current directory's media-only playlist.
+A player keeps Nemo running while open; closing it releases that keep-alive.
+Nemo can then exit when no other windows or operations require it.
+Double-click a track or use the previous/next buttons or **Ctrl+Left/Right**.
+Opening the playlist and changing tracks select and scroll to the playing row,
+even in a long directory listing.
+Videos loop the current file by default, retaining playback speed; use the
+previous/next controls to change files. Audio playback advances automatically
+and stops at the end of the playlist. Decoder and looping errors are shown
+rather than silently skipping files.
+
+**Delete** sends only the playing track to Trash with Nemo's usual confirmation
+and error handling, just like image previews. Cancelling leaves the track alone;
+successful removal advances to the next track, or the previous one at the end.
+The speed selector offers **0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x and 3x**, preserving
+voice pitch for audiobooks. Speed is retained across tracks and seeks in that
+window. A file that cannot seek/change speed reports the limitation.
+
+The **Volume** slider sits beside the mute icon and adjusts this player's audio
+from **0–100%**, without changing other players or system volume. Volume and mute
+are remembered for new players, including after restarting Nemo; mute/unmute
+preserves the level. Focus the slider (or press **Alt+V**) and use arrow keys for
+fine adjustment. Both controls remain adjacent in fullscreen. Playlist selection
+uses the theme's full selected colors, including while unfocused and with the
+live smplOS stylesheet enabled.
+
+Optional **-16 LUFS** normalization is off by default and remembered for new
+players. It measures the entire local track in a single low-priority background
+worker, without decoding video, altering files, or using network/audio devices.
+An uncached track plays at its original level immediately; **Analyzing** becomes
+**Ready for next play**, never a mid-track gain jump. Enabling it during playback
+also takes effect on the next play; disabling restores original level immediately.
+Cached tracks use a fixed gain before the player's independent volume control.
+**Peak-limited** means the **-1 dBTP** true-peak ceiling prevents reaching -16 LUFS;
+there is no compression or limiting, and dynamics are preserved. Silence is
+unchanged; unmeasurable audio is never boosted, but can receive peak-safe
+attenuation. Playback speed and
+optional added tones can affect the final output; the measurement describes the
+original decoded stereo track, not a guarantee about downstream effects/devices.
+Status text reports unsupported sources, decoding/cache errors, and silence
+explicitly. Analysis is audio-only and supports local regular files; closing or
+changing tracks cancels unfinished work. Results persist in
+`~/.cache/nemo/loudness-v1` and are invalidated by file identity, size, and
+nanosecond modification/change times. Building this feature requires
+**libebur128 1.2.6 or newer**.
+
+The initially selected file resumes its saved position; playlist navigation
+starts each subsequent track at the beginning. Positions survive restarting
+Nemo, are ignored if the file changes, and use the reading/playback-position
+preference above. The existing sidebar preview remains independent and muted.
+
+The **Visuals** dropdown remembers your choice across tracks, new players and
+Nemo restarts. It initially defaults to **Off**. A named effect stays selected;
+only **Automatic** cycles every 30 seconds. The real
+[projectM](https://github.com/projectM-visualizer/projectm) MilkDrop-compatible
+engine provides twelve original presets and six bundled MIT-licensed modern
+shader presets by Gianluca Boiano (M0Rf30), with license and pinned provenance.
+Nebula's star accents follow bass onsets rather than a separate flashing clock;
+Neon Sacred Geometry does not invent beats during silence. These use projectM's
+frequency-band analysis, not drum-source separation. Ambient motion can continue
+between beats; the procedural flight scenes intentionally react more subtly.
+There are also native **Stereo spectrum** segmented bars, a scrolling
+log-frequency **Spectrogram**, and music-reactive **Digital rain**. The first
+two analyze the left and right channels independently. These effects use an
+opaque black canvas, not the previous homemade clouds or a lifted gray
+background. Only this player's decoded stereo audio is used: no microphone or
+desktop audio capture, runtime downloads, or network connection.
+
+**Stellar Voyage** flies through a seeded three-dimensional star field past
+procedurally shaded planets. **Earthflight** follows a gentle, terrain-clearing
+route over generated mountains, sandy shores, lakes, and mixed forests. Both
+are native OpenGL scenes, not videos or downloaded maps; each player generates
+its own landscape and pauses travel while its visualization is suspended.
+
+**Photosensitivity warning:** visual effects may flash. Do not enable them if
+sensitive to flashing lights; there are no safety or medical claims. Reduced GTK
+animations stop motion. Paused, hidden, minimized, and fully covered views stop
+requesting frames and collecting visualization PCM; audio continues. Visible
+unfocused players keep animating. X11 coverage includes multiple opaque windows;
+Wayland suspension follows compositor frame throttling. Rendering uses two
+shared workers off the UI thread and an 800x450 canvas scaled to the player,
+including fullscreen. Flight scenes use 400x225 on detected software renderers
+to bound CPU cost. Text and controls keep their normal
+theme and native background transparency; the visualization itself is opaque.
+An unavailable projectM/OpenGL renderer reports an error without stopping audio.
+
+Visuals are registered by stable IDs in `src/nemo-media-effects.c`; names,
+resources and generated-preset variants do not depend on registry positions.
+The player shares rendering scheduling and visibility handling across effects,
+while procedural 3D scenes live in `src/nemo-flight-renderer.c`. Adding a preset
+does not require changing playback or playlist code; a new rendering backend
+still requires implementation and integration with the shared renderer.
+
+Building the MilkDrop presets requires projectM **4.1 or newer**
+(`projectM-4.pc`) and libepoxy; use `-Dprojectm=enabled` to require support or
+`-Dprojectm=disabled` to omit those presets and flight scenes. Native FFT and
+digital rain effects remain available
+without projectM/OpenGL. The default `auto` enables projectM when available.
+projectM is LGPL-2.1-or-later; the generated presets are original Nemo source,
+not unlicensed preset packs. Arch/smplOS and Debian/LMDE release builds require
+projectM support. Since LMDE provides only projectM 3, Debian builds also
+publish separate projectM 4 runtime/development packages and their unmodified,
+checksum-pinned upstream source archive. Install the matching development
+package before building Nemo from source on Debian.
+Optional **Binaural tones**, off by default, mix quiet 200 Hz
+and 240 Hz stereo tones (a 40 Hz difference) after speed correction. Use stereo
+headphones at low volume; this is not a medical treatment and makes no meditation
+or therapeutic efficacy claims. No intentional 40 Hz visual strobe is implemented.
+
+**F** or the fullscreen button toggles fullscreen; **Escape** exits fullscreen
+before closing the player. Native-alpha themes can make the background and video
+letterboxing translucent on composited desktops without fading text, controls,
+video or visualization foregrounds. Without a compositor the background is
+opaque; whole-window opacity is never reduced.
+
+Video transport shows the absolute, zero-based **Frame** number to the right of
+the timecode. It is calculated from playback time and the video's frame rate;
+for variable-frame-rate video it is an estimate. Audio shows elapsed time without
+a frame number. In fullscreen, the seek bar and transport controls overlay the
+video only while the pointer is near the bottom edge or over the controls.
+Moving away hides them; leaving fullscreen restores the normal transport panel.
+The transport panel uses the theme's toolbar background and text colors in both
+windowed and fullscreen modes, including live theme changes.
 
 ## Browsing Archives and ISO Images
 
@@ -320,6 +472,17 @@ pane layout are preserved. Remote folders require their connection to be availab
 Disk Usage Overview tabs also restore normally, including when Overview is the
 active tab or the only tab in a pane; they do not leave the startup window hidden.
 
+In Disk Usage Overview, **Dashboard / Heatmap** switches the whole page between
+the existing donut/Pareto charts and a size-proportional folder treemap. Choose a
+volume, then double-click a folder to zoom in; **Zoom Out** or Backspace returns
+to its parent, and **Reset Zoom** returns to the volume root. Arrow keys select
+tiles and Enter activates them. Files open their containing folder with the file
+selected, rather than launching it. Hover a tile for its full path and size.
+**Measure Again** refreshes the snapshot. Heatmap scans start only on demand,
+run at background CPU/I/O priority without a time limit, and are cancelled when
+you leave the heatmap or close Overview. Completed snapshots survive switching
+back to the dashboard. Unreadable contents are explicitly marked incomplete.
+
 Right-click any directory in the breadcrumb bar to **Add to Favorites** or
 **Add Bookmark** without navigating there. These act on the clicked directory,
 not the current selection. Existing favorites/bookmarks are not duplicated.
@@ -344,6 +507,13 @@ Bookmarks**. The new Favorites shortcut leaves an existing assignment alone.
 
 ## Keyboard Shortcuts
 
+**Ctrl+Shift+Enter** copies the selected files' full paths to the clipboard as
+plain text, one path per line. With no marked files, it uses the keyboard cursor.
+Remote files use their full URI. This does not copy file contents or prepare a
+file transfer. Configure **Copy Full Paths as Text** under **Preferences →
+Keyboard Shortcuts → Clipboard**; existing conflicting shortcuts are preserved.
+Text-entry fields retain their editing behavior.
+
 ### Marking files with the keyboard
 
 List, icon and compact views support Commander-style persistent marks.
@@ -363,11 +533,28 @@ folders and displays each total in the **Size** column. This runs in the
 background, includes hidden contents, and uses the same counting rules as
 Properties; unreadable contents are marked **incomplete**. Calculated folders
 sort by their byte totals rather than item counts. Press Space again to
-recalculate; totals are temporary, not saved as folder metadata. Configure
+recalculate; totals are temporary, not saved as folder metadata. Navigating away
+or closing the view cancels its unfinished size requests. Hard-link detection
+uses indexed filesystem/inode identities so large trees do not require repeated
+linear searches on the UI thread.
+Selected folders share a dedicated pool of up to four workers with low CPU and
+idle disk-I/O priority on Linux. Folders run concurrently without imposing a
+scan time limit; a single folder is scanned by one worker. Navigation cancels
+both queued and running requests. **Incomplete** means some contents could not
+be read, not that a size or time limit was reached; the folder tooltip includes
+the first failed path and error when tooltips are enabled. Configure
 **Calculate Folder Sizes** under **Keyboard Shortcuts → File Operations**.
 For a selection containing no folders, Space retains its preview behavior;
 typing, filtering, and text editing keep their existing Space handling.
 Desktop icons retain their existing selection behavior.
+
+**F8** and **Delete** move the selection to Trash using the normal confirmation
+policy; cancelling leaves files untouched. If Trash is unavailable, Nemo asks
+before permanently deleting instead. Delete still edits text in entry fields.
+Permanent deletion keeps the existing Delete preference and confirmation policy.
+**Shift+Delete** and **Shift+F8** are the primary and alternate defaults under
+**Keyboard Shortcuts → File Operations**; existing custom bindings are preserved,
+and new alternate defaults do not take shortcuts already assigned to other actions.
 
 | Shortcut | Action |
 |----------|--------|
@@ -382,6 +569,9 @@ Desktop icons retain their existing selection behavior.
 | **Alt+F5** | Copy selected files and folders into a new 7z archive |
 | **Alt+Shift+F5** | Pack into a new verified 7z archive, then remove originals |
 | **F6** | Move dialog |
+| **Ctrl+Shift+Enter** | Copy full file paths as plain text, one per line |
+| **F8 / Delete** | Move selected files to Trash (normal confirmation applies) |
+| **Shift+Delete / Shift+F8** | Delete permanently, without moving to Trash (normal confirmation applies) |
 | **Space** | Calculate sizes of selected folders |
 | **Alt+C** | Close the visible docked file-transfer panel |
 | **Ctrl+Left / Ctrl+Right** | Previous / next visited folder |

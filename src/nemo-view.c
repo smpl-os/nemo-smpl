@@ -227,6 +227,7 @@ struct NemoViewDetails
 	NemoFile *directory_as_file;
 	NemoFile *parent_entry;
 	GList *operation_selection_cache;
+	GList *directory_size_requests;
 	NemoFile *location_popup_directory_as_file;
 	NemoBookmarkList *bookmarks;
 	GdkEventButton *location_popup_event;
@@ -377,6 +378,9 @@ static void     reset_filter_state                             (NemoView      *v
 
 static void     nemo_view_merge_menus                      (NemoView      *view);
 static void     nemo_view_unmerge_menus                    (NemoView      *view);
+static gboolean view_file_still_belongs                    (NemoView      *view,
+                                                           NemoFile      *file,
+                                                           NemoDirectory *directory);
 static void     nemo_view_init_show_hidden_files           (NemoView      *view);
 static void     clipboard_changed_callback                     (NemoClipboardMonitor *monitor,
 								NemoView      *view);
@@ -509,10 +513,27 @@ nemo_view_call_set_selection (NemoView *view, GList *selection)
 GList *
 nemo_view_get_selection_for_file_transfer (NemoView *view)
 {
+	GList *files;
+
 	g_return_val_if_fail (NEMO_IS_VIEW (view), NULL);
 
-	return nemo_file_list_filter_parent_entries (
+	files = nemo_file_list_filter_parent_entries (
 		NEMO_VIEW_CLASS (G_OBJECT_GET_CLASS (view))->get_selection_for_file_transfer (view));
+#ifdef NEMO_SMPL
+	/* Move notifications relocate NemoFiles before batched UI rows are removed. */
+	for (GList *l = files, *next; l != NULL; l = next) {
+		next = l->next;
+		gboolean belongs = view->details->model != NULL &&
+		    view_file_still_belongs (view, l->data, view->details->model);
+		for (GList *d = view->details->subdirectory_list; !belongs && d != NULL; d = d->next)
+			belongs = view_file_still_belongs (view, l->data, d->data);
+		if (!belongs) {
+			nemo_file_unref (l->data);
+			files = g_list_delete_link (files, l);
+		}
+	}
+#endif
+	return files;
 }
 
 /**
@@ -2948,6 +2969,18 @@ real_unmerge_menus (NemoView *view)
     }
 
 	ui_manager = nemo_window_get_ui_manager (view->details->window);
+
+#ifdef NEMO_SMPL
+    if (view->details->dir_action_group != NULL) {
+        GList *actions = gtk_action_group_list_actions (view->details->dir_action_group);
+        /* UIManager removes proxies lazily; their accelerators can outlive the view. */
+        for (GList *l = actions; l != NULL; l = l->next) {
+            gtk_action_set_sensitive (l->data, FALSE);
+            g_signal_handlers_disconnect_by_data (l->data, view);
+        }
+        g_list_free (actions);
+    }
+#endif
 
 	nemo_ui_unmerge_ui (ui_manager,
 				&view->details->dir_merge_id,
@@ -7202,18 +7235,37 @@ action_copy_files_callback (GtkAction *action,
 	nemo_file_list_free (selection);
 }
 
+#ifdef NEMO_SMPL
+void
+nemo_view_copy_paths (NemoView *view)
+#else
 static void
-action_copy_path_callback (GtkAction *action,
-			   gpointer callback_data)
+action_copy_path_callback (GtkAction *action, gpointer callback_data)
+#endif
 {
+#ifndef NEMO_SMPL
 	NemoView *view;
+#endif
 	GList *selection, *l;
 	GString *paths;
 	GtkClipboard *clipboard;
 
+#ifndef NEMO_SMPL
 	view = NEMO_VIEW (callback_data);
+#endif
 	selection = nemo_view_get_selection (view);
 
+#ifdef NEMO_SMPL
+	if (selection == NULL && NEMO_VIEW_GET_CLASS (view)->get_cursor_file != NULL) {
+		NemoFile *file = NEMO_VIEW_GET_CLASS (view)->get_cursor_file (view);
+		if (file != NULL) {
+			if (nemo_file_is_parent_entry (file))
+				nemo_file_unref (file);
+			else
+				selection = g_list_prepend (NULL, file);
+		}
+	}
+#endif
 	if (selection == NULL) {
 		return;
 	}
@@ -7251,6 +7303,12 @@ action_copy_path_callback (GtkAction *action,
 }
 
 #ifdef NEMO_SMPL
+static void
+action_copy_path_callback (GtkAction *action, gpointer callback_data)
+{
+	nemo_view_copy_paths (NEMO_VIEW (callback_data));
+}
+
 static void
 archive_selection (NemoView *view, gboolean move)
 {
@@ -7304,7 +7362,12 @@ nemo_view_calculate_directory_sizes (NemoView *view)
 	for (GList *item = selection; item != NULL; item = item->next) {
 		NemoFile *file = item->data;
 		if (nemo_file_is_directory (file) && !nemo_file_is_parent_entry (file)) {
-			nemo_file_calculate_directory_size (file);
+			if (!file->details->calculated_size_pending) {
+				if (g_list_find (view->details->directory_size_requests, file) == NULL)
+					view->details->directory_size_requests = g_list_prepend (
+						view->details->directory_size_requests, nemo_file_ref (file));
+				nemo_file_calculate_directory_size (file);
+			}
 			calculated = TRUE;
 		}
 	}
@@ -9475,6 +9538,8 @@ real_merge_menus (NemoView *view)
                                GTK_UI_MANAGER_MENUITEM, FALSE);
     }
     nemo_keybindings_apply_all ();
+    /* A pane switch must replace accelerator proxies before the next key event. */
+    gtk_ui_manager_ensure_update (ui_manager);
 #endif
 
 	view->details->scripts_invalid = TRUE;
@@ -11612,6 +11677,12 @@ nemo_view_stop_loading (NemoView *view)
 {
 	g_return_if_fail (NEMO_IS_VIEW (view));
 
+	GList *size_requests = view->details->directory_size_requests;
+	view->details->directory_size_requests = NULL;
+	for (GList *item = size_requests; item != NULL; item = item->next)
+		nemo_file_cancel_directory_size (item->data);
+	nemo_file_list_free (size_requests);
+
     if (view->details->window) {
         GtkUIManager *ui_manager;
 
@@ -12569,12 +12640,14 @@ nemo_view_class_init (NemoViewClass *klass)
 		g_autofree gchar *trash_accel = g_settings_get_string (nemo_keybinding_settings, "trash");
 		g_autofree gchar *trash_alt_accel = g_settings_get_string (nemo_keybinding_settings, "trash-alt");
 		g_autofree gchar *delete_accel = g_settings_get_string (nemo_keybinding_settings, "delete-permanently");
-		guint trash_key = 0, trash_alt_key = 0, delete_key = 0;
-		GdkModifierType trash_mods = 0, trash_alt_mods = 0, delete_mods = 0;
+		g_autofree gchar *delete_alt_accel = g_settings_get_string (nemo_keybinding_settings, "delete-permanently-alt");
+		guint trash_key = 0, trash_alt_key = 0, delete_key = 0, delete_alt_key = 0;
+		GdkModifierType trash_mods = 0, trash_alt_mods = 0, delete_mods = 0, delete_alt_mods = 0;
 
 		gtk_accelerator_parse (trash_accel, &trash_key, &trash_mods);
 		gtk_accelerator_parse (trash_alt_accel, &trash_alt_key, &trash_alt_mods);
 		gtk_accelerator_parse (delete_accel, &delete_key, &delete_mods);
+		gtk_accelerator_parse (delete_alt_accel, &delete_alt_key, &delete_alt_mods);
 
 		if (trash_key != 0) {
 			gtk_binding_entry_add_signal (binding_set, trash_key, trash_mods,
@@ -12586,6 +12659,10 @@ nemo_view_class_init (NemoViewClass *klass)
 		}
 		if (delete_key != 0) {
 			gtk_binding_entry_add_signal (binding_set, delete_key, delete_mods,
+			                              "delete", 0);
+		}
+		if (delete_alt_key != 0) {
+			gtk_binding_entry_add_signal (binding_set, delete_alt_key, delete_alt_mods,
 			                              "delete", 0);
 		}
 	} else {
@@ -12611,5 +12688,7 @@ nemo_view_class_init (NemoViewClass *klass)
 			gtk_binding_entry_add_signal (binding_set, GDK_KEY_Delete, GDK_SHIFT_MASK,
 			                              "delete", 0);
 		}
+		gtk_binding_entry_add_signal (binding_set, GDK_KEY_F8, GDK_SHIFT_MASK,
+		                              "delete", 0);
 	}
 }

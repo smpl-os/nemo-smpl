@@ -826,6 +826,10 @@ nemo_main_application_local_command_line (GApplication *application,
 		  NULL, NULL },
 		{ "version", '\0', 0, G_OPTION_ARG_NONE, &version,
 		  N_("Show the version of the program."), NULL },
+#ifdef NEMO_SMPL
+		{ "foreground", '\0', 0, G_OPTION_ARG_NONE, NULL,
+		  N_("Keep Nemo attached to an interactive terminal."), NULL },
+#endif
 		{ "geometry", 'g', 0, G_OPTION_ARG_STRING, &self->priv->geometry,
 		  N_("Create the initial window with the given geometry. "
              "Examples: nemo --geometry=+100+100, nemo --geometry=600x400, nemo --geometry=600x400+100+100."), N_("GEOMETRY") },

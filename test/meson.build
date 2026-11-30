@@ -12,8 +12,14 @@ if smpl_features_enabled
     is_parallel: false,
   )
   archive_source_test_sources = []
+  loudness_test_sources = []
+  flight_test_sources = []
+  if projectm_enabled
+    flight_test_sources = ['../src/nemo-flight-renderer.c']
+  endif
   if gstreamer_enabled
     archive_source_test_sources = ['../src/nemo-archive-source.c']
+    loudness_test_sources = ['../src/nemo-media-loudness.c']
   endif
   copy_integrity_schemas = custom_target('copy-integrity-schemas',
     input: '../libnemo-private/org.nemo.gschema.xml',
@@ -156,25 +162,51 @@ if smpl_features_enabled
     include_directories: [rootInclude, include_directories('../src')],
     dependencies: nemo_deps,
     c_args: nemo_definitions,
-    link_args: ['-Wl,--wrap=nemo_overview_start_lazy_cache', '-Wl,--wrap=eel_pop_up_context_menu'],
+    link_args: ['-Wl,--wrap=nemo_overview_start_lazy_cache',
+                '-Wl,--wrap=nemo_overview_new', '-Wl,--wrap=eel_pop_up_context_menu'] +
+               (gstreamer_enabled ? ['-Wl,--wrap=gst_element_factory_make'] : []),
   )
   test('Nemo session persistence', hardening_python,
     args: hardening_runner + [hardening_python.full_path(), files('test-window-session.py')[0],
                              nemo, folder_persistence_test],
-    env: {'GSETTINGS_SCHEMA_DIR': meson.current_build_dir()},
+    env: {'GSETTINGS_SCHEMA_DIR': meson.current_build_dir(),
+          'NEMO_TEST_GSTREAMER': gstreamer_enabled ? '1' : '0',
+          'NEMO_TEST_PROJECTM': projectm_enabled ? '1' : '0'},
     depends: copy_integrity_schemas,
     suite: 'hardening',
-    timeout: 90,
+    timeout: 150,
     is_parallel: false,
   )
   ui_regressions = [
+    executable('test-delete-shortcuts',
+      'test-delete-shortcuts.c',
+      objects: [copy_selection_objects, nemo.extract_objects('nemo-view.c')],
+      include_directories: [rootInclude, include_directories('../src')],
+      dependencies: nemo_deps,
+      c_args: nemo_definitions,
+      link_args: ['-Wl,--wrap=nemo_overview_start_lazy_cache',
+                  '-Wl,--wrap=nemo_inhibit_power_manager',
+                  '-Wl,--wrap=nemo_file_operations_delete',
+                  '-Wl,--wrap=nemo_file_operations_trash_or_delete'],
+    ),
+    executable('test-overview-scan',
+      ['test-overview-scan.c', '../src/nemo-dir-analyzer.c'],
+      include_directories: [rootInclude],
+      dependencies: nemo_deps,
+      c_args: nemo_definitions,
+      link_args: ['-Wl,--wrap=g_get_monotonic_time', '-Wl,--wrap=lstat',
+                  '-Wl,--wrap=lstat64'],
+    ),
     executable('test-directory-sizes',
       'test-directory-sizes.c',
       objects: [copy_selection_objects, nemo.extract_objects('nemo-view.c')],
       include_directories: [rootInclude, include_directories('../src')],
       dependencies: nemo_deps,
       c_args: nemo_definitions,
-      link_args: ['-Wl,--wrap=nemo_overview_start_lazy_cache'],
+      link_args: ['-Wl,--wrap=nemo_overview_start_lazy_cache',
+                  '-Wl,--wrap=g_file_enumerate_children',
+                  '-Wl,--wrap=g_file_enumerator_next_file',
+                  '-Wl,--wrap=g_thread_pool_new'],
     ),
     completion_test,
     executable('test-file-colors',
@@ -282,7 +314,7 @@ if smpl_features_enabled
         '../src/nemo-paged-viewer.c',
         '../src/nemo-dir-analyzer.c',
         '../src/nemo-document-viewer.c',
-      ] + archive_source_test_sources,
+      ] + archive_source_test_sources + loudness_test_sources + flight_test_sources + gresources,
       include_directories: [rootInclude],
       dependencies: nemo_deps,
       c_args: nemo_definitions + document_test_args,
@@ -300,6 +332,30 @@ if smpl_features_enabled
       link_args: ['-Wl,--gc-sections'],
     ),
   ]
+  if gstreamer_enabled
+    visual_background_test = executable('test-nemo-visual-background',
+      ['test-nemo-visual-background.c'] + flight_test_sources,
+      include_directories: [rootInclude],
+      dependencies: nemo_deps,
+      c_args: nemo_definitions,
+    )
+    ui_regressions += [visual_background_test]
+    if find_program('weston', required: false).found()
+      test('Wayland visualization suspension', hardening_python,
+        args: [files('run-isolated-regression.py')[0], '--wayland', visual_background_test],
+        env: ['GSETTINGS_SCHEMA_DIR=' + meson.current_build_dir()],
+        timeout: 60,
+      )
+    endif
+  endif
+  if projectm_enabled
+    ui_regressions += [executable('test-nemo-visual-flight',
+      ['test-nemo-visual-flight.c'] + flight_test_sources + gresources,
+      include_directories: [rootInclude],
+      dependencies: nemo_deps,
+      c_args: nemo_definitions,
+    )]
+  endif
   foreach pair : [['archive-dialog', 'nemo-archive-dialog'],
                   ['archive-shortcuts', 'nemo-keybindings']]
     ui_regressions += [executable('test-' + pair[0],
@@ -385,15 +441,19 @@ if smpl_features_enabled
   endif
   foreach regression : ui_regressions
     regression_suites = ['hardening']
+    regression_runner = hardening_runner
+    if regression.name() == 'test-delete-shortcuts'
+      regression_runner += ['--gvfs']
+    endif
     if regression == completion_test
       regression_suites += ['transfer-safety']
     endif
     test(regression.name(), hardening_python,
-      args: hardening_runner + [regression],
+      args: regression_runner + [regression],
       env: {'GSETTINGS_SCHEMA_DIR': meson.current_build_dir()},
       depends: ui_regression_dependencies,
       suite: regression_suites,
-      timeout: regression.name() == 'test-archive-actions' ? 120 : 60,
+      timeout: regression.name() in ['test-archive-actions', 'test-directory-sizes'] ? 120 : 60,
       is_parallel: false,
     )
   endforeach
