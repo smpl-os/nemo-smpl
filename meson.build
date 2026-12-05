@@ -1,7 +1,7 @@
 # Meson build file
 
 # https://github.com/linuxmint/nemo
-project('nemo', 'c', version : '1.4.108', meson_version : '>=0.64.0')
+project('nemo', 'c', version : '1.4.110', meson_version : '>=0.64.0')
 
 # 1. If the library code has changed at all since last release, then increment revision.
 # 2. If any interfaces have been added, then increment current and set revision to 0.
@@ -188,11 +188,17 @@ endif
 conf.set('HAVE_LIBRAW', libraw_enabled)
 
 document_preview_enabled = smpl_features_enabled and get_option('document_preview')
+conf.set_quoted('NEMO_MERMAID_INSTALL_PATH', join_paths(get_option('prefix'), get_option('libexecdir'), 'nemo-mermaid'))
+conf.set_quoted('NEMO_MERMAID_BROWSER_PATH', get_option('mermaid_browser'))
+if not get_option('mermaid_browser').startswith('/')
+  error('mermaid_browser must be an absolute executable path')
+endif
 if document_preview_enabled
   md4c_html = dependency('md4c-html', version: '>=0.4.8')
   poppler_glib = dependency('poppler-glib', version: '>=21.12')
   document_mutool = find_program('mutool')
   document_bwrap = find_program('bwrap')
+  install_subdir('data/mermaid', install_dir: join_paths(get_option('libexecdir'), 'nemo-mermaid'), strip_directory: true)
 endif
 conf.set('HAVE_DOCUMENT_PREVIEW', document_preview_enabled)
 

@@ -5,6 +5,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <config.h>
+
 #include <cairo.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +33,9 @@
 #define MAX_PAGE_POINTS 20000.0
 #define MAX_QUERY_BYTES 1024
 #define MAX_METADATA_BYTES 4096
+#define NEEDS_DIAGRAM_WORKER 76
+#define MAX_DIAGRAMS 32
+#define MAX_DIAGRAM_BYTES (64 * 1024)
 
 typedef struct {
     GString *text;
@@ -421,7 +426,154 @@ append_html (const MD_CHAR *text, MD_SIZE length, void *userdata)
 }
 
 static gboolean
-markdown_to_html (const char *input, const char *output, GError **error)
+diagram_memory_limit (GError **error)
+{
+    g_autofree char *groups = NULL;
+    char *end;
+    char *group;
+
+    if (!g_file_get_contents ("/proc/self/cgroup", &groups, NULL, error))
+        return FALSE;
+    group = g_str_has_prefix (groups, "0::/") ? groups : strstr (groups, "\n0::/");
+    if (group == NULL)
+        return fail (error, "Mermaid requires a cgroup v2 memory-limited worker");
+    if (*group == '\n')
+        group++;
+    end = strchr (group + 3, '\n');
+    if (end != NULL)
+        *end = '\0';
+    const char *controls[] = { "memory.max", "memory.swap.max", "pids.max" };
+    const guint64 caps[] = { 768 * 1024 * 1024, 0, 128 };
+    for (guint i = 0; i < G_N_ELEMENTS (controls); i++) {
+        g_autofree char *path = g_build_filename ("/sys/fs/cgroup", group + 3, controls[i], NULL);
+        g_autofree char *maximum = NULL;
+        if (!g_file_get_contents (path, &maximum, NULL, error))
+            return FALSE;
+        guint64 value = g_ascii_strtoull (maximum, &end, 10);
+        if (end == maximum || (*end != '\0' && strcmp (end, "\n") != 0) ||
+            (caps[i] != 0 && value == 0) || value > caps[i])
+            return fail (error, "Mermaid requires a process-tree cap of at most 768 MiB, no swap and at most 128 tasks");
+    }
+    return TRUE;
+}
+
+static void
+diagram_code_text (GMarkupParseContext *context, const char *text, gsize length,
+                   gpointer data, GError **error)
+{
+    g_string_append_len (data, text, length);
+}
+
+static gboolean
+render_diagram (const char *code, gsize length, const char *directory, guint index,
+                const char *background, const char *foreground, GPtrArray *assets,
+                char **image, GError **error)
+{
+    static const GMarkupParser parser = { .text = diagram_code_text };
+    g_autoptr(GString) source = g_string_new (NULL);
+    g_autoptr(GMarkupParseContext) context =
+        g_markup_parse_context_new (&parser, 0, source, NULL);
+    g_autofree char *wrapped = NULL;
+    g_autofree char *name = g_strdup_printf ("diagram-%u", index);
+    g_autofree char *input = g_build_filename (directory, name, NULL);
+    g_autofree char *config = g_strconcat (input, ".json", NULL);
+    g_autofree char *puppeteer = g_strconcat (input, ".browser.json", NULL);
+    g_autofree char *browser = NULL;
+    g_autoptr(GSubprocess) process = NULL;
+    g_autoptr(JsonBuilder) settings = json_builder_new ();
+    g_autoptr(JsonBuilder) browser_settings = json_builder_new ();
+    guchar header[24];
+    FILE *file;
+
+    if (length > MAX_DIAGRAM_BYTES)
+        return fail (error, "Mermaid diagram exceeds the 64 KiB limit");
+    wrapped = g_strdup_printf ("<code>%.*s</code>", (int) length, code);
+    if (!g_markup_parse_context_parse (context, wrapped, -1, error) ||
+        !g_markup_parse_context_end_parse (context, error))
+        return FALSE;
+    *image = g_strconcat (input, ".png", NULL);
+    g_ptr_array_add (assets, g_strdup (*image));
+    g_ptr_array_add (assets, g_strdup (input));
+    g_ptr_array_add (assets, g_strdup (config));
+    g_ptr_array_add (assets, g_strdup (puppeteer));
+    if (!g_file_set_contents (input, source->str, source->len, error))
+        return FALSE;
+
+    json_builder_begin_object (settings);
+    json_builder_set_member_name (settings, "securityLevel");
+    json_builder_add_string_value (settings, "strict");
+    json_builder_set_member_name (settings, "maxTextSize");
+    json_builder_add_int_value (settings, MAX_DIAGRAM_BYTES);
+    json_builder_set_member_name (settings, "maxEdges");
+    json_builder_add_int_value (settings, 500);
+    json_builder_set_member_name (settings, "theme");
+    json_builder_add_string_value (settings, "base");
+    if (background != NULL) {
+        json_builder_set_member_name (settings, "themeVariables");
+        json_builder_begin_object (settings);
+        const char *names[] = { "primaryTextColor", "secondaryTextColor",
+            "tertiaryTextColor", "lineColor", "textColor", "primaryBorderColor" };
+        for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
+            json_builder_set_member_name (settings, names[i]);
+            json_builder_add_string_value (settings, foreground);
+        }
+        json_builder_set_member_name (settings, "primaryColor");
+        json_builder_add_string_value (settings, background);
+        json_builder_end_object (settings);
+    }
+    json_builder_end_object (settings);
+    if (!write_json (settings, config, error))
+        return FALSE;
+
+    if (g_str_has_prefix (NEMO_MERMAID_BROWSER_PATH, "/usr/"))
+        browser = g_strdup (NEMO_MERMAID_BROWSER_PATH);
+    else {
+        g_autofree char *base = g_path_get_basename (NEMO_MERMAID_BROWSER_PATH);
+        browser = g_build_filename ("/mermaid-browser", base, NULL);
+    }
+    json_builder_begin_object (browser_settings);
+    json_builder_set_member_name (browser_settings, "executablePath");
+    json_builder_add_string_value (browser_settings, browser);
+    json_builder_set_member_name (browser_settings, "args");
+    json_builder_begin_array (browser_settings);
+    /* Chromium's sandbox is replaced by the enclosing no-network bubblewrap
+     * namespace and process-tree cgroup, not disabled in the host process. */
+    const char *flags[] = { "--no-sandbox", "--disable-dev-shm-usage",
+        "--disable-gpu", "--no-zygote", "--single-process" };
+    for (guint i = 0; i < G_N_ELEMENTS (flags); i++)
+        json_builder_add_string_value (browser_settings, flags[i]);
+    json_builder_end_array (browser_settings);
+    json_builder_end_object (browser_settings);
+    if (!write_json (browser_settings, puppeteer, error))
+        return FALSE;
+
+    const char *argv[] = { "/usr/bin/node",
+        "/mermaid/node_modules/@mermaid-js/mermaid-cli/src/cli.js",
+        "-i", input, "-o", *image, "-c", config, "-p", puppeteer,
+        "-b", background != NULL ? background : "#ffffff", "-w", "1000", NULL };
+    process = g_subprocess_newv (argv, G_SUBPROCESS_FLAGS_STDOUT_SILENCE, error);
+    if (process == NULL || !g_subprocess_wait_check (process, NULL, error))
+        return FALSE;
+    int fd = open_bounded (*image, MAX_PNG_BYTES, NULL, error);
+    if (fd < 0)
+        return FALSE;
+    file = fdopen (fd, "rb");
+    if (file == NULL) {
+        close (fd);
+        return file_error (error, "Cannot read Mermaid image");
+    }
+    gboolean valid = fread (header, 1, sizeof header, file) == sizeof header &&
+        memcmp (header, "\x89PNG\r\n\x1a\n", 8) == 0 &&
+        read_be32 (header + 16) > 0 && read_be32 (header + 16) <= MAX_WIDTH &&
+        read_be32 (header + 20) > 0 && read_be32 (header + 20) <= MAX_HEIGHT;
+    fclose (file);
+    return valid || fail (error, "Mermaid image exceeds the supported page dimensions");
+}
+
+static gboolean
+markdown_to_html (const char *input, const char *output, gboolean diagrams,
+                  const char *background, const char *foreground,
+                  GPtrArray *assets, GError **error)
 {
     static const char prefix[] =
         "<!doctype html><html><head><meta charset=\"utf-8\"/>"
@@ -436,6 +588,7 @@ markdown_to_html (const char *input, const char *output, GError **error)
     g_autofree char *source = NULL;
     HtmlOutput html = { g_string_new (NULL), FALSE };
     GString *safe = NULL;
+    g_autoptr(GString) rendered = NULL;
     goffset size;
     gsize length;
     FILE *file = NULL;
@@ -494,7 +647,52 @@ markdown_to_html (const char *input, const char *output, GError **error)
         g_string_append (safe, "[image]");
         cursor = end + 1;
     }
-    result = g_file_set_contents (output, safe->str, safe->len, error);
+    const char *marker = "<pre><code class=\"language-mermaid\">";
+    cursor = safe->str;
+    rendered = g_string_new (NULL);
+    guint count = 0;
+    while (*cursor != '\0') {
+        const char *begin = strstr (cursor, marker);
+        if (begin == NULL) {
+            g_string_append (rendered, cursor);
+            break;
+        }
+        if (!diagrams) {
+            g_set_error_literal (error, g_quark_from_static_string ("nemo-document-worker"),
+                                 NEEDS_DIAGRAM_WORKER, "Markdown contains Mermaid diagrams");
+            goto out;
+        }
+        if (++count > MAX_DIAGRAMS) {
+            fail (error, "Markdown exceeds the 32-diagram limit");
+            goto out;
+        }
+        const char *code = begin + strlen (marker);
+        const char *end = strstr (code, "</code></pre>");
+        g_autofree char *image = NULL;
+        g_autofree char *directory = g_path_get_dirname (output);
+        if (end == NULL) {
+            fail (error, "Invalid generated Mermaid code block");
+            goto out;
+        }
+        if (!render_diagram (code, end - code, directory, count,
+                             background, foreground, assets, &image, error))
+            goto out;
+        g_autofree char *basename = g_path_get_basename (image);
+        g_autofree char *escaped = g_markup_escape_text (basename, -1);
+        g_string_append_len (rendered, cursor, begin - cursor);
+        g_string_append_printf (rendered,
+            "<p><img src=\"%s\" style=\"max-width:100%%\" alt=\"Mermaid diagram\"/></p>", escaped);
+        cursor = end + strlen ("</code></pre>");
+        if (rendered->len > MAX_HTML_BYTES) {
+            fail (error, "Markdown HTML exceeds the 16 MiB output limit");
+            goto out;
+        }
+    }
+    if (rendered->len > MAX_HTML_BYTES) {
+        fail (error, "Markdown HTML exceeds the 16 MiB output limit");
+        goto out;
+    }
+    result = g_file_set_contents (output, rendered->str, rendered->len, error);
 out:
     if (file != NULL)
         fclose (file);
@@ -576,7 +774,7 @@ write_reader_stylesheet (const char *path, const char *kind, const char *backgro
 static gboolean
 prepare_document (const char *kind, const char *input, const char *pdf,
                   const char *metadata, const char *background,
-                  const char *foreground, GError **error)
+                  const char *foreground, gboolean diagrams, GError **error)
 {
     const char *kinds[] = { "markdown", "epub", "fb2", "mobi", "pdf", "cbz", NULL };
     g_autofree char *source = g_canonicalize_filename (input, NULL);
@@ -585,6 +783,7 @@ prepare_document (const char *kind, const char *input, const char *pdf,
     g_autofree char *stylesheet = NULL;
     g_autoptr(GSubprocess) converter = NULL;
     g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(GPtrArray) assets = g_ptr_array_new_with_free_func (g_free);
     PopplerDocument *document = NULL;
     gboolean result = FALSE;
     const char *argv[18] = {
@@ -595,6 +794,10 @@ prepare_document (const char *kind, const char *input, const char *pdf,
 
     if (!g_strv_contains (kinds, kind))
         return fail (error, "Unsupported document kind");
+    if (diagrams && strcmp (kind, "markdown") != 0)
+        return fail (error, "Mermaid preparation is supported only for Markdown");
+    if (diagrams && !diagram_memory_limit (error))
+        return FALSE;
     if (background != NULL) {
         if (strcmp (kind, "pdf") == 0 || strcmp (kind, "cbz") == 0)
             return fail (error, "Theme colors are supported only for reflowable documents");
@@ -620,7 +823,7 @@ prepare_document (const char *kind, const char *input, const char *pdf,
     close (fd);
     if (strcmp (kind, "markdown") == 0) {
         html = g_strconcat (staged_pdf, ".html", NULL);
-        if (!markdown_to_html (input, html, error))
+        if (!markdown_to_html (input, html, diagrams, background, foreground, assets, error))
             goto out;
         g_free (source);
         source = g_canonicalize_filename (html, NULL);
@@ -667,6 +870,8 @@ prepare_document (const char *kind, const char *input, const char *pdf,
     }
     result = write_json (builder, metadata, error);
 out:
+    for (guint i = 0; i < assets->len; i++)
+        g_unlink (g_ptr_array_index (assets, i));
     if (document != NULL)
         g_object_unref (document);
     if (html != NULL)
@@ -933,10 +1138,12 @@ main (int argc, char **argv)
     g_autoptr(GError) error = NULL;
     gboolean success = FALSE;
 
-    if ((argc == 6 || argc == 8) && strcmp (argv[1], "prepare") == 0)
+    if ((argc == 6 || argc == 8) &&
+        (strcmp (argv[1], "prepare") == 0 || strcmp (argv[1], "prepare-diagrams") == 0))
         success = prepare_document (argv[2], argv[3], argv[4], argv[5],
                                     argc == 8 ? argv[6] : NULL,
-                                    argc == 8 ? argv[7] : NULL, &error);
+                                    argc == 8 ? argv[7] : NULL,
+                                    strcmp (argv[1], "prepare-diagrams") == 0, &error);
     else if ((argc == 7 || argc == 8) && strcmp (argv[1], "render") == 0)
         success = render_page (argv[2], argv[3], argv[4], argv[5], argv[6],
                                NULL, argc == 8 ? argv[7] : NULL, &error);
@@ -949,6 +1156,9 @@ main (int argc, char **argv)
         fail (&error, "Usage: renderer prepare KIND INPUT PDF JSON [BG FG] | render PDF PAGE WIDTH HEIGHT PNG [QUERY] | render-themed PDF PAGE WIDTH HEIGHT PNG BG [QUERY] | search PDF NEEDLE START DIRECTION JSON");
 
     if (!success) {
+        if (error != NULL && error->domain == g_quark_from_static_string ("nemo-document-worker") &&
+            error->code == NEEDS_DIAGRAM_WORKER)
+            return NEEDS_DIAGRAM_WORKER;
         g_printerr ("nemo-document-renderer: %.512s\n",
                     error != NULL ? error->message : "Document operation failed");
         return 1;

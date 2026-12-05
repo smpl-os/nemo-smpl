@@ -50,7 +50,8 @@ jobs:
             python3 python3-gi x11proto-dev \
             dbus-daemon gvfs xvfb xauth weston libarchive-dev libarchive-tools libsqlite3-dev \
             libisofs-dev xorriso \
-            libmd4c-dev libmd4c-html0-dev libpoppler-glib-dev mupdf-tools bubblewrap
+            libmd4c-dev libmd4c-html0-dev libpoppler-glib-dev mupdf-tools bubblewrap \
+            nodejs npm chromium
 
       - name: Build and install pinned projectM 4 dependency packages
         run: |
@@ -80,8 +81,16 @@ jobs:
               --newversion "${DEBIAN_VERSION}+smpl${VERSION}" \
               --distribution stable --force-distribution "smplOS Nemo ${VERSION} release."
           chown -R builder:builder "$BUILD_ROOT"
+          runuser -u builder -- npm ci --prefix "$BUILD_ROOT/source/data/mermaid" --ignore-scripts --no-audit --no-fund
           runuser -u builder -- sh -c \
             'cd "$1" && dpkg-buildpackage -us -uc -b' sh "$BUILD_ROOT/source"
+
+          NEMO_DEB=$(find "$BUILD_ROOT" -maxdepth 1 -name 'nemo_*_amd64.deb' -print -quit)
+          test -n "$NEMO_DEB"
+          dpkg-deb --fsys-tarfile "$NEMO_DEB" | tar -tf - > "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/@mermaid-js/mermaid-cli/src/cli\.js$' "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/mermaid/package\.json$' "$BUILD_ROOT/nemo-package-files"
+          grep -Eq '/nemo/nemo-mermaid/node_modules/puppeteer/package\.json$' "$BUILD_ROOT/nemo-package-files"
 
           mkdir -p debian-build
           cp projectm-debian/*.deb projectm-debian/libprojectM-*.tar.gz debian-build/

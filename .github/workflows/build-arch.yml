@@ -77,7 +77,7 @@ jobs:
                 gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav pulseaudio \
                 pango gobject-introspection libgsf python zstd mesa \
                 dbus gvfs xorg-server-xvfb xorg-xauth weston libarchive sqlite libisofs libisoburn \
-                md4c poppler-glib mupdf-tools bubblewrap
+                md4c poppler-glib mupdf-tools bubblewrap nodejs npm chromium
 
               BUILD_UID=$(stat -c %u /src)
               if [ "$BUILD_UID" -eq 0 ]; then
@@ -85,6 +85,7 @@ jobs:
                 exit 1
               fi
               useradd -m -u "$BUILD_UID" builder
+              runuser -u builder -- npm ci --prefix data/mermaid --ignore-scripts --no-audit --no-fund
 
               runuser -u builder -- meson setup build \
                 --prefix=/usr \
@@ -96,6 +97,10 @@ jobs:
 
               rm -rf stage
               DESTDIR="$PWD/stage" ninja -C build install
+              test -x stage/usr/libexec/nemo-document-renderer
+              test -f stage/usr/libexec/nemo-mermaid/node_modules/@mermaid-js/mermaid-cli/src/cli.js
+              test -f stage/usr/libexec/nemo-mermaid/node_modules/mermaid/package.json
+              test -f stage/usr/libexec/nemo-mermaid/node_modules/puppeteer/package.json
 
               ARTIFACT="nemo-smpl-${VERSION}-arch-'"${{ matrix.arch }}"'-rootfs.tar.zst"
               tar -C stage -I "zstd -19 -T0" -cf "$ARTIFACT" .
@@ -119,6 +124,7 @@ jobs:
           license=(
             GPL-2.0-or-later LGPL-2.0-or-later LGPL-3.0-only GPL-3.0-only
             CC-BY-SA-3.0 CC-BY-SA-4.0 CC-BY-4.0 CC0-1.0 MIT BSD-3-Clause
+            0BSD Apache-2.0 BSD-2-Clause EPL-2.0 ISC MPL-2.0 OFL-1.1 Python-2.0 Unlicense
           )
           depends=(
             at-spi2-core bash cairo cinnamon-desktop dconf exempi gcc-libs
@@ -126,6 +132,7 @@ jobs:
             json-glib libexif libx11 libxmlb libprojectm libepoxy libebur128 pango python python-cairo
             python-gobject xapp gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
             webp-pixbuf-loader libraw md4c poppler-glib mupdf-tools bubblewrap libarchive sqlite libisofs
+            'nodejs>=20' chromium systemd
           )
           provides=(nemo)
           conflicts=(nemo)

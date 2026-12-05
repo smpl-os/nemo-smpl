@@ -29,10 +29,14 @@ probe_spawn (GSubprocessLauncher *launcher, const char * const *argv, GError **e
 	g_assert_true (g_thread_self () != main_thread);
 	g_autoptr (GPtrArray) args = g_ptr_array_new_with_free_func (g_free);
 	gboolean unshared = FALSE, parent_death = FALSE, clean = FALSE;
+	guint namespaces = 0;
 	g_mutex_lock (&probe_lock);
 	const char *mode = fixture_mode;
 	for (int i = 0; argv[i]; i++) {
 		unshared |= !strcmp (argv[i], "--unshare-all");
+		namespaces += !strcmp (argv[i], "--unshare-user") || !strcmp (argv[i], "--unshare-ipc") ||
+		              !strcmp (argv[i], "--unshare-pid") || !strcmp (argv[i], "--unshare-net") ||
+		              !strcmp (argv[i], "--unshare-uts");
 		parent_death |= !strcmp (argv[i], "--die-with-parent");
 		clean |= !strcmp (argv[i], "--clearenv");
 		if (!strcmp (argv[i], "--bind") && argv[i + 1] && argv[i + 2] &&
@@ -55,15 +59,15 @@ probe_spawn (GSubprocessLauncher *launcher, const char * const *argv, GError **e
 		}
 		g_ptr_array_add (args, g_strdup (argv[i]));
 		if (!strcmp (argv[i], "/renderer") && argv[i + 1]) {
-			if (!strcmp (argv[i + 1], "prepare")) prepare_count++;
+			if (!strcmp (argv[i + 1], "prepare") || !strcmp (argv[i + 1], "prepare-diagrams")) prepare_count++;
 			if (!strcmp (argv[i + 1], "render") || !strcmp (argv[i + 1], "render-themed")) render_count++;
 			if (!strcmp (argv[i + 1], "search")) search_count++;
 		}
 	}
-	g_assert_true (unshared);
+	g_assert_true (unshared || namespaces == 5);
 	g_assert_true (parent_death);
 	g_assert_true (clean);
-	g_assert_cmpstr (argv[0], ==, "/usr/bin/bwrap");
+	g_assert_true (!strcmp (argv[0], "/usr/bin/bwrap") || !strcmp (argv[0], "/usr/bin/systemd-run"));
 	g_ptr_array_add (args, NULL);
 	GSubprocess *process = g_subprocess_launcher_spawnv (launcher,
 		(const char * const *) args->pdata, error);
@@ -121,8 +125,9 @@ static int
 fixture_main (int argc, char **argv, const char *mode)
 {
 	struct rlimit limit;
+	gboolean diagrams = !strcmp (argv[1], "prepare-diagrams");
 	if (getrlimit (RLIMIT_CPU, &limit) || limit.rlim_cur != 20 ||
-	    getrlimit (RLIMIT_AS, &limit) || limit.rlim_cur != 768 * 1024 * 1024 ||
+	    (!diagrams && (getrlimit (RLIMIT_AS, &limit) || limit.rlim_cur != 768 * 1024 * 1024)) ||
 	    getrlimit (RLIMIT_FSIZE, &limit) || limit.rlim_cur != DOCUMENT_PDF_LIMIT) {
 		g_printerr ("Unexpected document child resource limits\n");
 		return 91;
@@ -145,7 +150,10 @@ fixture_main (int argc, char **argv, const char *mode)
 		close (fd);
 		return 98;
 	}
-	if (!strcmp (mode, "slow") || (!strcmp (argv[1], "search") && !strcmp (argv[3], "slow"))) {
+	if (!strcmp (mode, "diagram-slow") && !diagrams)
+		return 76;
+	if (!strcmp (mode, "slow") || !strcmp (mode, "diagram-slow") ||
+	    (!strcmp (argv[1], "search") && !strcmp (argv[3], "slow"))) {
 		/* A grandchild must die as well as the GSubprocess/bwrap process. */
 		int fd = open ("/work/heartbeat", O_WRONLY | O_CREAT | O_APPEND, 0600);
 		if (fd < 0)
@@ -432,6 +440,88 @@ test_reflow_theme (void)
 }
 
 static void
+test_mermaid_document (void)
+{
+	g_autofree char *path = fixture_path ("diagrams.md");
+	g_assert_true (g_file_set_contents (path,
+	    "# DiagramSentinel\n\n"
+	    "```mermaid\nflowchart LR\nA[Grid] --> B[Inverter]\n```\n\n"
+	    "```mermaid\nsequenceDiagram\nAlice->>Bob: Hello\n```\n\n"
+	    "```mermaid\npie title Energy\n\"Solar\" : 60\n\"Grid\" : 40\n```\n\n"
+	    "EndSentinel\n", -1, NULL));
+	Harness h = { 0 };
+	harness_init (&h, NULL);
+	harness_load (&h, "diagrams.md", "text/markdown");
+	if (!harness_wait (&h)) {
+		harness_clear (&h);
+		return;
+	}
+	g_autofree char *manager = g_strdup_printf ("/run/user/%u/systemd/private", (unsigned) getuid ());
+	if (!g_file_test (manager, G_FILE_TEST_EXISTS) ||
+	    !g_file_test (NEMO_MERMAID_BROWSER_PATH, G_FILE_TEST_IS_EXECUTABLE)) {
+		g_assert_nonnull (h.error);
+		g_assert_null (h.viewer->pixbuf);
+		g_test_message ("Missing diagram runtime: explicit fail-closed result verified");
+	} else {
+		g_assert_no_error (h.error);
+		g_assert_nonnull (h.viewer->pixbuf);
+		nemo_document_viewer_search_set_needle (h.viewer, "flowchart LR");
+		nemo_document_viewer_search_find_next (h.viewer);
+		wait_search (h.viewer);
+		g_assert_false (nemo_document_viewer_search_has_match (h.viewer));
+		nemo_document_viewer_search_set_needle (h.viewer, "EndSentinel");
+		nemo_document_viewer_search_find_next (h.viewer);
+		wait_search (h.viewer);
+		g_assert_true (nemo_document_viewer_search_has_match (h.viewer));
+		g_autofree char *pdf = g_build_filename (h.viewer->job->path, "prepare", "document.pdf", NULL);
+		g_autofree char *contents = NULL;
+		gsize size;
+		g_assert_true (g_file_get_contents (pdf, &contents, &size, NULL));
+		guint embedded = 0;
+		for (gsize i = 0; i + 15 <= size; i++)
+			embedded += !memcmp (contents + i, "/Subtype/Image", 14) ||
+			            !memcmp (contents + i, "/Subtype /Image", 15);
+		g_assert_cmpuint (embedded, >=, 3);
+	}
+	harness_clear (&h);
+	g_unlink (path);
+}
+
+static void
+test_mermaid_literal_and_error (void)
+{
+	g_autofree char *path = fixture_path ("literal.md");
+	g_assert_true (g_file_set_contents (path,
+	    "~~~~text\n```mermaid\nflowchart LR\nA --> B\n```\n~~~~\n", -1, NULL));
+	Harness h = { 0 };
+	harness_init (&h, NULL);
+	harness_load (&h, "literal.md", "text/markdown");
+	if (!harness_wait (&h)) {
+		harness_clear (&h);
+		g_unlink (path);
+		return;
+	}
+	g_assert_no_error (h.error);
+	g_assert_cmpint (prepare_count, ==, 1);
+	nemo_document_viewer_search_set_needle (h.viewer, "flowchart LR");
+	nemo_document_viewer_search_find_next (h.viewer);
+	wait_search (h.viewer);
+	g_assert_true (nemo_document_viewer_search_has_match (h.viewer));
+	harness_clear (&h);
+
+	g_assert_true (g_file_set_contents (path, "```mermaid\nnot a diagram\n```\n", -1, NULL));
+	h = (Harness) { 0 };
+	harness_init (&h, NULL);
+	harness_load (&h, "literal.md", "text/markdown");
+	harness_wait (&h);
+	g_assert_nonnull (h.error);
+	g_assert_null (h.viewer->pixbuf);
+	g_assert_cmpuint (h.viewer->pages, ==, 0);
+	harness_clear (&h);
+	g_unlink (path);
+}
+
+static void
 test_navigation_resize (void)
 {
 	Harness h = { 0 };
@@ -465,6 +555,36 @@ test_navigation_resize (void)
 	wait_render (h.viewer);
 	g_assert_cmpuint (h.viewer->page, ==, 1);
 	double zoom = h.viewer->zoom;
+	GdkEventScroll wheel = { .type = GDK_SCROLL, .state = GDK_CONTROL_MASK,
+	                        .direction = GDK_SCROLL_UP };
+	gboolean handled = FALSE;
+	g_signal_emit_by_name (h.viewer->drawing, "scroll-event", &wheel, &handled);
+	g_assert_true (handled);
+	g_assert_cmpfloat_with_epsilon (h.viewer->zoom, zoom * 1.25, 0.00001);
+	wait_render (h.viewer);
+	wheel.direction = GDK_SCROLL_DOWN;
+	g_signal_emit_by_name (h.viewer->scroll, "scroll-event", &wheel, &handled);
+	g_assert_true (handled);
+	g_assert_cmpfloat_with_epsilon (h.viewer->zoom, zoom, 0.00001);
+	wheel.direction = GDK_SCROLL_SMOOTH;
+	wheel.delta_y = -0.5;
+	g_signal_emit_by_name (h.viewer->drawing, "scroll-event", &wheel, &handled);
+	g_assert_true (handled);
+	g_assert_cmpfloat (h.viewer->zoom, >, zoom);
+	wheel.delta_y = 0;
+	wheel.delta_x = 1;
+	g_assert_false (document_scroll (h.viewer->drawing, &wheel, h.viewer));
+	double wheel_zoom = h.viewer->zoom;
+	wheel.state = 0;
+	wheel.direction = GDK_SCROLL_DOWN;
+	g_assert_false (document_scroll (h.viewer->drawing, &wheel, h.viewer));
+	g_assert_cmpfloat (h.viewer->zoom, ==, wheel_zoom);
+	document_set_zoom (h.viewer, 4);
+	wheel.state = GDK_CONTROL_MASK;
+	wheel.direction = GDK_SCROLL_UP;
+	g_assert_true (document_scroll (h.viewer->drawing, &wheel, h.viewer));
+	g_assert_cmpfloat (h.viewer->zoom, ==, 4);
+	document_set_zoom (h.viewer, zoom);
 	document_zoom_clicked (GTK_BUTTON (h.viewer->zoom_in), h.viewer);
 	g_assert_cmpfloat (h.viewer->zoom, >, zoom);
 	gtk_window_resize (GTK_WINDOW (h.window), 700, 450);
@@ -563,11 +683,18 @@ test_rapid_selection_and_search (void)
 static void
 test_cancel_reaps_descendants (gconstpointer destroy)
 {
+	gboolean diagrams = GPOINTER_TO_INT (destroy) == 2;
+	gboolean destroying = GPOINTER_TO_INT (destroy) == 1;
 	Harness h = { 0 };
-	harness_init (&h, "slow");
-	harness_load (&h, "three-pages.pdf", "application/pdf");
-	if (!sandbox_available) {
+	harness_init (&h, diagrams ? "diagram-slow" : "slow");
+	harness_load (&h, diagrams ? "document.md" : "three-pages.pdf",
+	              diagrams ? "text/markdown" : "application/pdf");
+	g_autofree char *manager = g_strdup_printf ("/run/user/%u/systemd/private", (unsigned) getuid ());
+	if (!sandbox_available || (diagrams &&
+	    (!g_file_test (manager, G_FILE_TEST_EXISTS) ||
+	     !g_file_test (NEMO_MERMAID_BROWSER_PATH, G_FILE_TEST_IS_EXECUTABLE)))) {
 		harness_wait (&h);
+		g_assert_nonnull (h.error);
 		harness_clear (&h);
 		return;
 	}
@@ -587,7 +714,7 @@ test_cancel_reaps_descendants (gconstpointer destroy)
 	g_assert_cmpint (pid, >, 1);
 	gpointer weak = h.viewer;
 	g_object_add_weak_pointer (G_OBJECT (h.viewer), &weak);
-	if (GPOINTER_TO_INT (destroy)) {
+	if (destroying) {
 		gtk_widget_destroy (h.window);
 		g_assert_null (weak);
 	} else {
@@ -606,7 +733,7 @@ test_cancel_reaps_descendants (gconstpointer destroy)
 	g_assert_cmpint (before.st_size, ==, after.st_size);
 	close (fd);
 	g_assert_cmpuint (h.finished, ==, 0);
-	if (!GPOINTER_TO_INT (destroy)) {
+	if (!destroying) {
 		g_object_remove_weak_pointer (G_OBJECT (h.viewer), &weak);
 		harness_clear (&h);
 	}
@@ -827,6 +954,9 @@ main (int argc, char **argv)
 	g_test_add_func ("/document/native-pdf-markdown", test_real_document);
 	g_test_add_func ("/document/navigation-resize-zoom", test_navigation_resize);
 	g_test_add_func ("/document/reflow-theme", test_reflow_theme);
+	g_test_add_func ("/document/mermaid-rendering", test_mermaid_document);
+	g_test_add_func ("/document/mermaid-literal-error", test_mermaid_literal_and_error);
+	g_test_add_data_func ("/document/mermaid-cancel-reaps-descendants", GINT_TO_POINTER (2), test_cancel_reaps_descendants);
 	g_test_add_func ("/document/errors-retry", test_errors_and_retry);
 	g_test_add_func ("/document/rapid-selection-search", test_rapid_selection_and_search);
 	g_test_add_data_func ("/document/cancel-reaps-descendants", GINT_TO_POINTER (0), test_cancel_reaps_descendants);

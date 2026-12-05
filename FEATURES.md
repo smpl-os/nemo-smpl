@@ -32,7 +32,8 @@ These features are developed for nemo-smpl and are not expected to be accepted u
 Double Commander-style instant file viewer:
 
 - Text, image (including animated GIFs and camera RAW: DNG, ARW, CR2, NEF…), audio/video (GStreamer), and hex dump modes
-- Native paged Markdown, EPUB, plain UTF-8 FB2, basic DRM-free MOBI, PDF and CBZ previews, shared with the right preview pane; document paging, zoom and F3 search
+- Native paged Markdown, EPUB, plain UTF-8 FB2, basic DRM-free MOBI, PDF and CBZ previews, shared with the right preview pane; document paging, Ctrl+wheel zoom and F3 search
+- Fenced Mermaid flowcharts, sequence diagrams and charts render offline through the pinned Mermaid CLI and local headless Chromium, with the result embedded in the native document
 - Reflowable book previews follow the active theme's paper/text colors; PDFs and comics retain their original appearance, and embedded images are not inverted
 - Reading positions are remembered per document (page and scroll offset) and restored on the next preview; invalidated when the file changes, toggled under Preferences → Preview
 - Directory analysis: F3 on a folder shows Pareto bar chart + ranked biggest-files list
@@ -57,7 +58,7 @@ Double Commander-style instant file viewer:
 - Split view moved to Ctrl+F3
 - File-pane and right-preview dividers use a theme-aware 1-pixel line with a wider invisible resize target
 - Modular architecture: `NemoImageViewer`, `NemoPreviewDetails`, `NemoPagedViewer`, `NemoDocumentViewer`, `NemoPreviewUtils` shared between sidebar pane and quick preview
-- Document converters run offline in a restricted Bubblewrap process. No DRM, browser scripts, or unsandboxed conversion fallback; unsupported variants and limits are reported explicitly.
+- Document converters run offline in a restricted Bubblewrap process. Mermaid uses a memory-, swap- and task-limited systemd scope; the viewer does not execute document scripts. No DRM or unsandboxed conversion fallback; unsupported variants, missing dependencies and limits are reported explicitly.
 
 ### Shared Directory Analyzer Widget
 

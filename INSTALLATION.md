@@ -179,6 +179,26 @@ supported preview formats. Advanced Kindle variants, DRM and external Markdown
 images are not supported. Native conversion and rendered-page limits may reject
 oversized or unusually complex documents.
 
+Fenced `mermaid` blocks additionally require Node.js 20 or newer, Chromium,
+and a running systemd user manager with cgroup v2 memory, swap and task control.
+Before building/installing, populate the pinned local runtime:
+
+```bash
+npm ci --prefix data/mermaid --ignore-scripts
+```
+
+Meson installs that runtime as `nemo-mermaid` beside `nemo-document-renderer`.
+The browser defaults to `/usr/bin/chromium`; use
+`-Dmermaid_browser=/absolute/path` for a different Chromium executable.
+Mermaid runs sequentially in the offline sandbox, capped at 768 MiB for the
+whole process tree, zero swap, 128 tasks and 30 seconds. Documents are limited
+to 32 diagrams, each with at most 64 KiB of source. Missing prerequisites,
+invalid syntax and exceeded limits report a preview error; they do not bypass
+isolation or silently display the diagram source instead.
+
+Ctrl+mouse wheel zooms document previews, including smooth touchpad scrolling.
+Unmodified scrolling continues to scroll normally.
+
 ## 📱 Android/Phone File Transfer (MTP Setup)
 
 All installation methods automatically configure MTP support. After installation:

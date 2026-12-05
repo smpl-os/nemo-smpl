@@ -26,6 +26,9 @@
 #ifndef NEMO_DOCUMENT_WALL_SECONDS
 #define NEMO_DOCUMENT_WALL_SECONDS 30
 #endif
+#ifndef NEMO_MERMAID_RUNTIME_PATH
+#define NEMO_MERMAID_RUNTIME_PATH NEMO_MERMAID_INSTALL_PATH
+#endif
 
 #define DOCUMENT_INPUT_LIMIT (64 * 1024 * 1024)
 #define DOCUMENT_PDF_LIMIT (128 * 1024 * 1024)
@@ -633,7 +636,10 @@ document_child_limits (gpointer unused)
 	const struct rlimit memory = { 768 * 1024 * 1024, 768 * 1024 * 1024 };
 	const struct rlimit output = { DOCUMENT_PDF_LIMIT, DOCUMENT_PDF_LIMIT };
 	const struct rlimit core = { 0, 0 };
-	if (setrlimit (RLIMIT_CPU, &cpu) || setrlimit (RLIMIT_AS, &memory) ||
+	/* The diagram scope caps the whole process tree's physical memory. V8
+	 * reserves large virtual address ranges even for a small diagram. */
+	if (setrlimit (RLIMIT_CPU, &cpu) ||
+	    (!GPOINTER_TO_INT (unused) && setrlimit (RLIMIT_AS, &memory)) ||
 	    setrlimit (RLIMIT_FSIZE, &output) || setrlimit (RLIMIT_CORE, &core))
 		_exit (125);
 }
@@ -692,7 +698,7 @@ document_runtime_mount (GPtrArray *args, const char *path, GError **error)
 		g_autofree char *target = g_file_read_link (path, NULL);
 		const char *relative = target && *target == '/' ? target + 1 : target;
 		if (relative && (!strcmp (relative, "usr/lib") || !strcmp (relative, "usr/lib64") ||
-				 !strcmp (relative, "usr/lib32"))) {
+				 !strcmp (relative, "usr/lib32") || !strcmp (relative, "usr/bin"))) {
 			document_mount (args, "--symlink", target, path);
 			return TRUE;
 		}
@@ -713,6 +719,7 @@ static gboolean
 document_run_helper (DocumentJob *job, const char *work, const char * const *command,
 		     GCancellable *cancel, GError **error)
 {
+	gboolean diagrams = g_strcmp0 (command[0], "prepare-diagrams") == 0;
 	if (g_cancellable_set_error_if_cancelled (cancel, error))
 		return FALSE;
 	if (!g_file_test ("/usr/bin/bwrap", G_FILE_TEST_IS_EXECUTABLE) ||
@@ -722,21 +729,54 @@ document_run_helper (DocumentJob *job, const char *work, const char * const *com
 				     "unsandboxed preview is disabled");
 		return FALSE;
 	}
+	if (diagrams) {
+		g_autofree char *entry = g_build_filename (NEMO_MERMAID_RUNTIME_PATH,
+		    "node_modules", "@mermaid-js", "mermaid-cli", "src", "cli.js", NULL);
+		if (!g_file_test (entry, G_FILE_TEST_IS_REGULAR) ||
+		    !g_file_test ("/usr/bin/node", G_FILE_TEST_IS_EXECUTABLE) ||
+		    !g_file_test ("/usr/bin/systemd-run", G_FILE_TEST_IS_EXECUTABLE) ||
+		    !g_file_test (NEMO_MERMAID_BROWSER_PATH, G_FILE_TEST_IS_EXECUTABLE)) {
+			g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+			    "Mermaid preview requires the installed Nemo Mermaid dependencies, "
+			    "Node.js, Chromium and a systemd user manager; unbounded rendering is disabled");
+			return FALSE;
+		}
+	}
 	g_autofree char *stderr_path = g_build_filename (work, "stderr", NULL);
 	int stderr_fd = open (stderr_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (stderr_fd < 0)
 		return document_io_error (error, "Creating document diagnostic file");
 	g_autoptr (GSubprocessLauncher) launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDOUT_SILENCE);
 	g_subprocess_launcher_take_stderr_fd (launcher, stderr_fd);
-	g_subprocess_launcher_set_child_setup (launcher, document_child_limits, NULL, NULL);
-	const char *environment[] = { "PATH=/usr/bin", "LANG=C.UTF-8", NULL };
+	g_subprocess_launcher_set_child_setup (launcher, document_child_limits, GINT_TO_POINTER (diagrams), NULL);
+	g_autofree char *runtime = g_strdup_printf ("XDG_RUNTIME_DIR=/run/user/%u", (unsigned) getuid ());
+	g_autofree char *manager = g_strdup_printf (
+	    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%u/systemd/private", (unsigned) getuid ());
+	const char *environment[] = { "PATH=/usr/bin", "LANG=C.UTF-8",
+	                             diagrams ? runtime : NULL, diagrams ? manager : NULL, NULL };
 	g_subprocess_launcher_set_environ (launcher, (char **) environment);
 	g_subprocess_launcher_set_cwd (launcher, "/");
 	g_autoptr (GPtrArray) args = g_ptr_array_new_with_free_func (g_free);
-	const char *base[] = { "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
+	if (diagrams) {
+		const char *scope[] = { "/usr/bin/systemd-run", "--user", "--scope", "--quiet",
+		    "--property=MemoryMax=768M", "--property=MemorySwapMax=0",
+		    "--property=TasksMax=128", NULL };
+		for (guint i = 0; scope[i]; i++)
+			document_arg (args, scope[i]);
+	}
+	const char *base[] = { "/usr/bin/bwrap", "--die-with-parent",
 		"--new-session", "--clearenv", "--cap-drop", "ALL", NULL };
 	for (int i = 0; base[i]; i++)
 		document_arg (args, base[i]);
+	if (diagrams) {
+		/* Keep the cgroup identity so the worker can verify the scope's
+		 * memory.max. Its cgroup filesystem is mounted read-only. */
+		const char *namespaces[] = { "--unshare-user", "--unshare-ipc",
+		    "--unshare-pid", "--unshare-net", "--unshare-uts", NULL };
+		for (guint i = 0; namespaces[i]; i++)
+			document_arg (args, namespaces[i]);
+	} else
+		document_arg (args, "--unshare-all");
 	document_mount (args, "--ro-bind", "/usr", "/usr");
 	if (!document_runtime_mount (args, "/lib", error) ||
 	    !document_runtime_mount (args, "/lib64", error))
@@ -749,9 +789,19 @@ document_run_helper (DocumentJob *job, const char *work, const char * const *com
 	if (lstat ("/var/cache/fontconfig", &font_directory) == 0 && S_ISDIR (font_directory.st_mode))
 		document_mount (args, "--ro-bind", "/var/cache/fontconfig", "/var/cache/fontconfig");
 	document_mount (args, "--ro-bind", NEMO_DOCUMENT_RENDERER_PATH, "/renderer");
+	if (diagrams) {
+		if (!document_runtime_mount (args, "/bin", error))
+			return FALSE;
+		document_mount (args, "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup");
+		document_mount (args, "--ro-bind", NEMO_MERMAID_RUNTIME_PATH, "/mermaid");
+		if (!g_str_has_prefix (NEMO_MERMAID_BROWSER_PATH, "/usr/")) {
+			g_autofree char *browser_directory = g_path_get_dirname (NEMO_MERMAID_BROWSER_PATH);
+			document_mount (args, "--ro-bind", browser_directory, "/mermaid-browser");
+		}
+	}
 	/* The prepared document is read-only. Each render/search has a separate
 	 * writable directory, so cancelled and concurrent requests cannot collide. */
-	if (command[0] && strcmp (command[0], "prepare") != 0)
+	if (command[0] && strcmp (command[0], "prepare") != 0 && !diagrams)
 		document_mount (args, "--ro-bind", job->path, "/document");
 	document_mount (args, "--bind", work, "/work");
 	document_mount (args, "--setenv", "HOME", "/work");
@@ -775,7 +825,7 @@ document_run_helper (DocumentJob *job, const char *work, const char * const *com
 	g_autoptr (GMainContext) context = g_main_context_new ();
 	g_main_context_push_thread_default (context);
 	DocumentWait wait = { .process = process, .loop = g_main_loop_new (context, FALSE) };
-	GSource *timeout = g_timeout_source_new_seconds (NEMO_DOCUMENT_WALL_SECONDS);
+	GSource *timeout = g_timeout_source_new_seconds (diagrams ? 30 : NEMO_DOCUMENT_WALL_SECONDS);
 	g_source_set_callback (timeout, document_process_timeout, &wait, NULL);
 	g_source_attach (timeout, context);
 	gulong handler = g_cancellable_connect (cancel, G_CALLBACK (document_process_cancelled),
@@ -802,6 +852,27 @@ document_run_helper (DocumentJob *job, const char *work, const char * const *com
 		return FALSE;
 	}
 	if (!g_subprocess_get_successful (process)) {
+		/* The bounded native parser requests the separate bounded diagram
+		 * scope only when it actually encounters a Mermaid code block. */
+		if (!diagrams && g_strcmp0 (command[0], "prepare") == 0 &&
+		    g_strcmp0 (command[1], "markdown") == 0 &&
+		    g_subprocess_get_if_exited (process) &&
+		    g_subprocess_get_exit_status (process) == 76) {
+			guint count = 0;
+			while (command[count] != NULL)
+				count++;
+			const char **retry = g_new0 (const char *, count + 1);
+			for (guint i = 0; i < count; i++)
+				retry[i] = command[i];
+			retry[0] = "prepare-diagrams";
+			if (g_unlink (stderr_path) != 0) {
+				g_free (retry);
+				return document_io_error (error, "Preparing diagram diagnostics");
+			}
+			gboolean success = document_run_helper (job, work, retry, cancel, error);
+			g_free (retry);
+			return success;
+		}
 		g_autoptr (GBytes) diagnostic = document_read_output (work, "stderr", DOCUMENT_JSON_LIMIT, TRUE, NULL);
 		gsize length = 0;
 		const char *text = diagnostic ? g_bytes_get_data (diagnostic, &length) : "";
@@ -1296,10 +1367,40 @@ document_button_press (GtkWidget *widget, GdkEventButton *event, gpointer data)
 }
 
 static gboolean
+document_set_zoom (NemoDocumentViewer *self, double zoom)
+{
+	if (self->destroyed || !self->pages)
+		return FALSE;
+	zoom = CLAMP (zoom, 0.25, 4);
+	if (self->zoom == zoom)
+		return TRUE;
+	document_forget_restore (self);
+	self->zoom = zoom;
+	self->scroll_edge = 0;
+	document_update_size (self);
+	document_update_controls (self);
+	document_queue_render (self);
+	return TRUE;
+}
+
+static gboolean
 document_scroll (GtkWidget *widget, GdkEventScroll *event, gpointer data)
 {
+	NemoDocumentViewer *self = data;
+	if (event->state & GDK_CONTROL_MASK) {
+		double delta = 0;
+		if (event->direction == GDK_SCROLL_UP)
+			delta = -1;
+		else if (event->direction == GDK_SCROLL_DOWN)
+			delta = 1;
+		else if (event->direction == GDK_SCROLL_SMOOTH)
+			delta = event->delta_y;
+		if (delta != 0 && isfinite (delta))
+			return document_set_zoom (self, self->zoom * pow (1.25, -CLAMP (delta, -4, 4)));
+		return FALSE;
+	}
 	document_forget_restore (data);
-	((NemoDocumentViewer *) data)->scroll_edge = 0;
+	self->scroll_edge = 0;
 	return FALSE;
 }
 
@@ -1323,16 +1424,10 @@ static void
 document_zoom_clicked (GtkButton *button, gpointer data)
 {
 	NemoDocumentViewer *self = data;
-	if (self->destroyed)
-		return;
 	if (GTK_WIDGET (button) == self->fit)
-		self->zoom = 1;
+		document_set_zoom (self, 1);
 	else
-		self->zoom = CLAMP (self->zoom * (GTK_WIDGET (button) == self->zoom_in ? 1.25 : 0.8), 0.25, 4);
-	self->scroll_edge = 0;
-	document_update_size (self);
-	document_update_controls (self);
-	document_queue_render (self);
+		document_set_zoom (self, self->zoom * (GTK_WIDGET (button) == self->zoom_in ? 1.25 : 0.8));
 }
 
 static void
@@ -1648,6 +1743,7 @@ nemo_document_viewer_init (NemoDocumentViewer *self)
 	g_signal_connect (self->drawing, "key-press-event", G_CALLBACK (document_key), self);
 	g_signal_connect (self->drawing, "button-press-event", G_CALLBACK (document_button_press), self);
 	g_signal_connect (self->drawing, "scroll-event", G_CALLBACK (document_scroll), self);
+	g_signal_connect (self->scroll, "scroll-event", G_CALLBACK (document_scroll), self);
 	g_signal_connect (self->scroll, "size-allocate", G_CALLBACK (document_size_allocate), self);
 	g_signal_connect (self, "notify::scale-factor", G_CALLBACK (document_scale_changed), self);
 	g_signal_connect (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scroll)),

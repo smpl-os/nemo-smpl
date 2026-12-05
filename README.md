@@ -73,6 +73,7 @@ sudo apt-get install -f
 ```bash
 git clone https://github.com/KonTy/nemo.git
 cd nemo
+npm ci --prefix data/mermaid --ignore-scripts
 meson setup build --prefix=/usr -Dtracker=false
 ninja -C build
 sudo ninja -C build install
@@ -155,7 +156,9 @@ are still reported; verification itself is unchanged.
 
 F3 and the right preview pane share a native document viewer for **Markdown,
 EPUB, plain UTF-8 FB2, basic MOBI, PDF and CBZ**. It provides document paging, zoom,
-and F3 text search. Loading a sidebar preview never takes keyboard focus from
+and F3 text search. **Ctrl+mouse wheel zooms documents** in F3 and the preview pane;
+both ordinary wheel steps and smooth touchpad scrolling are supported.
+Loading a sidebar preview never takes keyboard focus from
 the file list: **Up/Down** continue selecting files. Use the scrollbar or
 **Alt+PgUp/Alt+PgDn** to scroll a text/document preview without leaving the file
 list; these bindings are configurable under **Keyboard Shortcuts → Preview**.
@@ -175,8 +178,23 @@ in F3, without taking focus from the file list. Directories and special files
 keep their information view rather than being read as byte streams.
 
 Rendering uses open-source **md4c**, the separate stock **MuPDF `mutool`**
-program, and **Poppler/Cairo**—not an embedded browser. Conversion/rendering
-runs in a restricted Bubblewrap process with no network or access to the
+program, and **Poppler/Cairo**, with no embedded browser in the viewer.
+Fenced `mermaid` blocks are rendered by the pinned **Mermaid CLI** using local
+headless Chromium, then embedded as images in the native document. Flowcharts,
+sequence diagrams and Mermaid charts use the same pipeline in F3 and the sidebar.
+External images and network resources remain unavailable.
+
+Install Node.js (20 or newer), Chromium and the pinned dependencies with
+`npm ci --prefix data/mermaid --ignore-scripts` before building/installing Nemo.
+The browser defaults to `/usr/bin/chromium`; configure another executable with
+`-Dmermaid_browser=/absolute/path`. Mermaid additionally requires a running
+systemd user manager with cgroup v2 memory, swap and task control. Its offline
+worker caps the whole process tree at 768 MiB, zero swap, 128 tasks and 30 seconds.
+Missing dependencies or
+invalid diagrams produce an explicit preview error, not a silent code-only
+fallback.
+
+Conversion/rendering runs in a restricted Bubblewrap process with no network or access to the
 original folder/home directory. The selected input is staged privately, with
 size, memory, CPU and time limits. Closing or switching the preview cancels
 the work. An unavailable sandbox or unsupported document produces an error;

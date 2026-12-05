@@ -32,7 +32,11 @@ else
 endif
 
 override_dh_strip:
-	dh_strip --dbg-package=nemo-dbg
+	# Upstream Node prebuilds include foreign architectures; preserve their bytes.
+	dh_strip --dbg-package=nemo-dbg -X/nemo-mermaid/node_modules/
+
+override_dh_shlibdeps:
+	dh_shlibdeps -X/nemo-mermaid/node_modules/
 
 override_dh_python3:
 	dh_python3 -p nemo-data /usr/share/nemo

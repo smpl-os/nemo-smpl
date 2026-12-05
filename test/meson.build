@@ -144,7 +144,10 @@ if smpl_features_enabled
   )
   document_test_args = []
   if document_preview_enabled
-    document_test_args = ['-DNEMO_DOCUMENT_RENDERER_PATH="@0@"'.format(document_renderer.full_path())]
+    document_test_args = [
+      '-DNEMO_DOCUMENT_RENDERER_PATH="@0@"'.format(document_renderer.full_path()),
+      '-DNEMO_MERMAID_RUNTIME_PATH="@0@"'.format(join_paths(meson.project_source_root(), 'data/mermaid')),
+    ]
     test('Native document renderer', hardening_python,
       args: hardening_runner + [hardening_python.full_path(), files('test-document-renderer.py')[0],
                                document_renderer],
