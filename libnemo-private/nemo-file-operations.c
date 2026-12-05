@@ -5500,7 +5500,9 @@ static gboolean
 move_without_fallback (CopyMoveJob *copy_job, GFile *src, GFile *dest, GFileCopyFlags flags,
                        GCancellable *cancellable, gboolean *published, GError **error)
 {
-	nemo_progress_info_set_details (copy_job->common.progress, _("Moving and synchronizing filesystem changes"));
+	g_autofree char *name = g_file_get_basename (src);
+	g_autofree char *details = g_strdup_printf (_("Moving \"%s\" and synchronizing filesystem changes"), name);
+	nemo_progress_info_set_details (copy_job->common.progress, details);
 	nemo_progress_info_pulse_progress (copy_job->common.progress);
 	return nemo_transfer_native_move (copy_job->transfer_guard, src, dest,
 	                                  (flags & G_FILE_COPY_OVERWRITE) != 0, published,
@@ -6085,6 +6087,23 @@ prepare_copy_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest, GError
 	return transaction;
 }
 
+static void
+report_transaction_progress (const char *phase, goffset current, goffset total, gpointer data)
+{
+	NemoProgressInfo *progress = data;
+	g_autoptr (GCancellable) cancel = nemo_progress_info_get_cancellable (progress);
+	g_autofree char *details = NULL;
+	if (g_cancellable_is_cancelled (cancel))
+		details = g_strdup (_("Cancellation requested; waiting for the current storage operation to return. Keep the device connected."));
+	else if (current >= 0 && total > 0)
+		details = g_strdup_printf (_("%s (%u%% read for checksum verification; transfer not complete)"),
+		                          phase, (guint) MIN (100.0 * current / total, 100.0));
+	else
+		details = g_strdup (phase);
+	nemo_progress_info_set_details (progress, details);
+	nemo_progress_info_pulse_progress (progress);
+}
+
 /* FALSE always means not completed. A changed or uncertain namespace sets
  * published even if replacement stopped between backup and installation.
  * Copied-move sources remain until sync, verification and cancellation checks succeed. */
@@ -6149,7 +6168,7 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 		g_clear_error (error);
 	}
 	if (dest_info != NULL &&
-	    !nemo_transfer_guard_expect (copy_job->transfer_guard, dest, error)) {
+	    !nemo_transfer_guard_expect (copy_job->transfer_guard, dest, job->cancellable, error)) {
 		goto out;
 	}
 	if (recognize_existing && dest_info != NULL) {
@@ -6354,7 +6373,9 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	    !copy_source_unchanged (dest, *compared_dest, job->cancellable, error)) {
 		goto out;
 	}
-	nemo_progress_info_set_details (job->progress, _("Installing and synchronizing the destination"));
+	nemo_transfer_transaction_set_progress_callback (transaction, report_transaction_progress,
+	                                                 job->progress);
+	nemo_progress_info_set_details (job->progress, _("Preparing the copied file for its final destination name"));
 	nemo_progress_info_pulse_progress (job->progress);
 	if (!nemo_transfer_transaction_publish (transaction, (flags & G_FILE_COPY_OVERWRITE) != 0,
 	                                        published, job->cancellable, error)) {
@@ -6363,6 +6384,8 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	owned = FALSE;
 	*published = TRUE;
 	nemo_file_changes_queue_file_added (dest);
+	nemo_progress_info_set_details (job->progress,
+	                               _("Flushing destination folder changes to storage; keep the device connected"));
 	if (parent_fd >= 0 && !sync_copy_fd (parent_fd, job->cancellable, error)) {
 		goto out;
 	}

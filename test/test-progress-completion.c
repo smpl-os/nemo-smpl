@@ -513,7 +513,7 @@ static GtkWidget *
 last_result (NemoProgressUIHandler *handler)
 {
     GList *children = gtk_container_get_children (GTK_CONTAINER (handler->priv->completed_list));
-    GtkWidget *row = g_list_last (children)->data;
+    GtkWidget *row = children->data;
     g_list_free (children);
     return row;
 }
@@ -537,6 +537,10 @@ assert_empty_manager (NemoProgressUIHandler *handler)
     g_assert_null (nemo_progress_info_manager_get_all_infos (handler->priv->manager));
     g_assert_cmpuint (g_hash_table_size (handler->priv->operations), ==, 0);
     g_assert_cmpuint (handler->priv->active_infos, ==, 0);
+    if (handler->priv->list != NULL) {
+        GList *children = gtk_container_get_children (GTK_CONTAINER (handler->priv->list));
+        g_assert_null (children);
+    }
 }
 
 static void
@@ -560,6 +564,18 @@ test_active_progress (void)
     g_object_ref_sink (widget);
     progress_window_close_clicked (NULL, handler);
     nemo_progress_info_set_status (info, "Copying");
+    nemo_progress_info_set_progress (info, 25, 100);
+    wait_for_progress ();
+    g_assert_true (gtk_progress_bar_get_show_text (GTK_PROGRESS_BAR (widget->priv->progress_bar)));
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==, 0.25);
+    g_assert_cmpstr (gtk_progress_bar_get_text (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==,
+                     "25% transferred");
+    nemo_progress_info_set_progress (info, 42, 100);
+    nemo_progress_info_pulse_progress (info);
+    wait_for_progress ();
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==, 0.42);
+    g_assert_cmpstr (gtk_progress_bar_get_text (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==,
+                     "42% transferred (still working)");
     nemo_progress_info_set_progress (info, 100, 100);
     wait_for_progress ();
     g_assert_cmpfloat (nemo_progress_info_get_progress (info), ==, 0.99);
@@ -575,11 +591,13 @@ test_active_progress (void)
     wait_for_progress ();
     g_assert_cmpuint (handler->priv->active_percent, ==, 0);
     g_assert_true (handler->priv->active_indeterminate);
-    g_assert_cmpuint (widget->priv->pulse_source, >, 0);
-    guint pulse_source = widget->priv->pulse_source;
+    g_assert_cmpuint (widget->priv->pulse_source, ==, 0);
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==, 0.99);
+    g_assert_cmpstr (gtk_progress_bar_get_text (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==,
+                     "100% transferred (still working)");
     g_usleep (250000);
     wait_for_progress ();
-    g_assert_nonnull (g_main_context_find_source_by_id (NULL, pulse_source));
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==, 0.99);
     g_assert_false (nemo_progress_info_get_is_finished (info));
     g_assert_null (strstr (status_tooltip, "%"));
     g_assert_nonnull (strstr (gtk_window_get_title (GTK_WINDOW (handler->priv->progress_window)),
@@ -588,14 +606,37 @@ test_active_progress (void)
     wait_for_progress ();
     g_assert_false (handler->priv->active_indeterminate);
     g_assert_cmpuint (widget->priv->pulse_source, ==, 0);
-    g_assert_null (g_main_context_find_source_by_id (NULL, pulse_source));
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (GTK_PROGRESS_BAR (widget->priv->progress_bar)), ==, 0);
     g_assert_cmpuint (handler->priv->active_percent, ==, 0);
     nemo_progress_info_pulse_progress (info);
     wait_for_progress ();
-    pulse_source = widget->priv->pulse_source;
+    g_assert_cmpuint (widget->priv->pulse_source, ==, 0);
+    NemoProgressInfo *unmeasured = nemo_progress_info_new ();
+    NemoProgressInfoWidget *waiting_widget = NEMO_PROGRESS_INFO_WIDGET (nemo_progress_info_widget_new (unmeasured));
+    g_object_ref_sink (waiting_widget);
+    nemo_progress_info_pulse_progress (unmeasured);
+    wait_for_progress ();
+    guint pulse_source = waiting_widget->priv->pulse_source;
     g_assert_cmpuint (pulse_source, >, 0);
-    gtk_widget_destroy (GTK_WIDGET (widget));
+    GList *buttons = gtk_container_get_children (GTK_CONTAINER (
+        gtk_widget_get_parent (waiting_widget->priv->running_start_pause_button)));
+    GtkWidget *cancel_button = g_list_last (buttons)->data;
+    gtk_button_clicked (GTK_BUTTON (cancel_button));
+    g_list_free (buttons);
+    wait_for_progress ();
+    g_assert_false (gtk_widget_get_sensitive (cancel_button));
+    g_assert_cmpstr (gtk_label_get_text (GTK_LABEL (waiting_widget->priv->status)), ==,
+                     "Cancellation requested");
+    g_assert_nonnull (strstr (gtk_label_get_text (GTK_LABEL (waiting_widget->priv->details)),
+                              "Waiting for the current operation to return"));
+    g_assert_false (nemo_progress_info_get_is_finished (unmeasured));
+    gtk_widget_destroy (GTK_WIDGET (waiting_widget));
     g_assert_null (g_main_context_find_source_by_id (NULL, pulse_source));
+    g_object_unref (waiting_widget);
+    nemo_progress_info_finish (unmeasured);
+    drain ();
+    g_object_unref (unmeasured);
+    gtk_widget_destroy (GTK_WIDGET (widget));
     g_object_unref (widget);
     nemo_progress_info_set_progress (info, 100, 100);
     finish_operation (info, NEMO_PROGRESS_OUTCOME_FAILED);
@@ -691,6 +732,10 @@ test_quick_visible (void)
     g_assert_cmpuint (notifications, ==, 0);
     g_assert_null (last_notification);
     const char *summary = last_summary (handler);
+    GtkProgressBar *completion_bar = g_object_get_data (G_OBJECT (last_result (handler)), "completion-bar");
+    g_assert_nonnull (completion_bar);
+    g_assert_cmpfloat (gtk_progress_bar_get_fraction (completion_bar), ==, 1.0);
+    g_assert_cmpstr (gtk_progress_bar_get_text (completion_bar), ==, "100% - Done");
     g_assert_true (g_str_has_prefix (summary, "Copy completed.\n"));
     g_assert_nonnull (strstr (summary, "From: source\nTo: destination"));
     g_assert_null (strstr (summary, "Waiting"));
@@ -729,6 +774,60 @@ test_hidden_completion (void)
     g_assert_cmpuint (holds, ==, 0);
     assert_empty_manager (handler);
     g_object_unref (info);
+    g_object_unref (handler);
+    drain ();
+}
+
+static void
+test_latest_move_result (void)
+{
+    NemoProgressUIHandler *handler = new_handler ();
+    NemoProgressInfo *earlier = new_operation_kind (NEMO_PROGRESS_OPERATION_MOVE);
+    nemo_progress_info_cancel (earlier);
+    NemoProgressResult cancelled = {
+        .operation = NEMO_PROGRESS_OPERATION_MOVE,
+        .outcome = NEMO_PROGRESS_OUTCOME_CANCELLED
+    };
+    nemo_progress_info_set_result (earlier, &cancelled);
+    nemo_progress_info_finish (earlier);
+    drain ();
+    g_assert_nonnull (strstr (last_summary (handler), "cancelled"));
+    g_assert_null (g_object_get_data (G_OBJECT (last_result (handler)), "completion-bar"));
+
+    NemoProgressInfo *current = new_operation_kind (NEMO_PROGRESS_OPERATION_MOVE);
+    nemo_progress_info_set_progress (current, 99, 100);
+    nemo_progress_info_pulse_progress (current);
+    drain ();
+    g_assert_cmpuint (handler->priv->active_infos, ==, 1);
+    g_assert_cmpuint (handler->priv->completed_count, ==, 1);
+    GList *active = gtk_container_get_children (GTK_CONTAINER (handler->priv->list));
+    g_assert_cmpuint (g_list_length (active), ==, 1);
+    g_assert_true (NEMO_PROGRESS_INFO_WIDGET (active->data)->priv->info == current);
+    g_list_free (active);
+    NemoProgressResult result = {
+        .operation = NEMO_PROGRESS_OPERATION_MOVE,
+        .outcome = NEMO_PROGRESS_OUTCOME_SUCCESS,
+        .completed_items = 1,
+        .completed_regular_files = 1,
+        .checksum_verified_files = 1
+    };
+    nemo_progress_info_set_result (current, &result);
+    nemo_progress_info_finish (current);
+    drain ();
+    assert_empty_manager (handler);
+    g_assert_cmpuint (handler->priv->completed_count, ==, 2);
+    g_assert_true (g_str_has_prefix (last_summary (handler), "Move completed."));
+    GtkProgressBar *bar = g_object_get_data (G_OBJECT (last_result (handler)), "completion-bar");
+    g_assert_nonnull (bar);
+    g_assert_cmpstr (gtk_progress_bar_get_text (bar), ==, "100% - Done");
+    GList *finished = gtk_container_get_children (GTK_CONTAINER (handler->priv->completed_list));
+    const char *previous = gtk_label_get_text (GTK_LABEL (
+        g_object_get_data (G_OBJECT (finished->next->data), "summary-label")));
+    g_assert_nonnull (strstr (previous, "cancelled"));
+    g_assert_null (g_object_get_data (G_OBJECT (finished->next->data), "completion-bar"));
+    g_list_free (finished);
+    g_object_unref (current);
+    g_object_unref (earlier);
     g_object_unref (handler);
     drain ();
 }
@@ -1813,6 +1912,7 @@ main (int argc, char **argv)
     } else {
     g_test_add_func ("/completion/quick-visible", test_quick_visible);
     g_test_add_func ("/completion/hidden-completion", test_hidden_completion);
+    g_test_add_func ("/completion/latest-move-result", test_latest_move_result);
     g_test_add_func ("/completion/quick-generic-hidden", test_quick_generic_hidden);
     g_test_add_func ("/completion/queued-move-visible", test_queued_move_visible);
     g_test_add_func ("/completion/visible-close", test_visible_and_close);

@@ -748,6 +748,9 @@ if smpl_features_enabled
   if dbus_run_session.found() and xvfb_run.found()
     foreach scenario : [
       'copy', 'verified-copy', 'private-source', 'chunked-copy',
+      'readonly-source-folder-copy', 'readonly-source-folder-move',
+      'readonly-source-folder-existing-move',
+      'cancel-existing-destination-snapshot',
       'crossfs-copy', 'zero-byte-copy', 'zero-advertised-size-copy',
       'short-read-copy', 'short-read-move', 'readback-short-read', 'pull-short-read',
       'metadata-no-version-move', 'source-changed-move', 'cancel-verification',

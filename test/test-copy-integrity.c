@@ -55,6 +55,10 @@ static const TestCase cases[] = {
     { "cancel-verification", CANCEL_VERIFY, TRUE, FALSE, TRUE, TRUE },
     { "verified-copy", NONE, FALSE, TRUE, FALSE, FALSE },
     { "private-source", NONE, FALSE, TRUE, FALSE, FALSE },
+    { "readonly-source-folder-copy", NONE, FALSE, TRUE, FALSE, FALSE },
+    { "readonly-source-folder-move", NONE, TRUE, FALSE, TRUE, FALSE },
+    { "readonly-source-folder-existing-move", NONE, TRUE, FALSE, TRUE, TRUE },
+    { "cancel-existing-destination-snapshot", NONE, TRUE, FALSE, TRUE, TRUE },
     { "metadata-preserved", NONE, FALSE, TRUE, FALSE, FALSE },
     { "default-permissions", DEFAULT_PERMS, FALSE, TRUE, FALSE, FALSE },
     { "default-permissions-move", DEFAULT_PERMS, TRUE, FALSE, TRUE, FALSE },
@@ -209,6 +213,7 @@ static struct {
     guint finished;
     gboolean running, done, success, timed_out;
     gboolean recovery_wait_tested;
+    gboolean staged_check_reported;
     int sequence, injections, conflicts, warnings, cleanup_warnings, attempts, ancestor_syncs;
     int power_warnings, mismatch_warnings, readback_warnings, cleanup_logs;
     int raced_mkdir_attempts, source_move_attempts, backend_children;
@@ -632,10 +637,13 @@ __wrap_read (int fd, void *buffer, size_t count)
             }
             item->checksum = ++fixture.sequence;
         } else if (stage && !stage->publish) {
-            if (named ("fallback-move") || named ("real-crossfs-move")) {
+            if (named ("fallback-move") || named ("real-crossfs-move") || named ("verified-copy")) {
                 g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
-                if (stage->stage_checksum == 0)
-                    g_assert_cmpstr (details, ==, "Verifying the copy");
+                if (g_strcmp0 (details, "Verifying the copy") != 0) {
+                    g_assert_nonnull (strstr (details, "Checking the staged file before giving it its final name"));
+                    g_assert_nonnull (strstr (details, "% read for checksum verification; transfer not complete"));
+                    fixture.staged_check_reported = TRUE;
+                }
                 g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
                 g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
             }
@@ -645,7 +653,16 @@ __wrap_read (int fd, void *buffer, size_t count)
             stage->stage_checksum = ++fixture.sequence;
         }
         if (target) {
+            if (target->publish && target->target_hash_reads == 0 &&
+                (named ("fallback-move") || named ("real-crossfs-move") || named ("verified-copy"))) {
+                g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+                g_assert_nonnull (strstr (details, "Checking the file at its final destination name"));
+                g_assert_nonnull (strstr (details, "0% read for checksum verification; transfer not complete"));
+                g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
+            }
             target->target_hash_reads++;
+            if (named ("cancel-existing-destination-snapshot"))
+                nemo_progress_info_cancel (fixture.progress);
             if (fixture.test->fault == EXIST_CANCEL) {
                 fixture.injections++;
                 g_cancellable_cancel (fixture.cancel);
@@ -1456,7 +1473,7 @@ __wrap_renameat2 (int oldfd, const char *oldname, int newfd, const char *newname
     if (publication) {
         if (named ("fallback-move") || named ("real-crossfs-move")) {
             g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
-            g_assert_cmpstr (details, ==, "Installing and synchronizing the destination");
+            g_assert_cmpstr (details, ==, "Giving the copied file its final destination name");
             g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
             g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
         }
@@ -1777,7 +1794,9 @@ successful_case (void)
             fault == ATTR_UNSUPPORTED || fault == ATTR_DENIED || fault == OPTIONAL_METADATA ||
             fault == NO_VERSION || fault == FOLDER_DIRECTORY_RACE) &&
            !file_over_folder () && !folder_over_file () && !nested_type_conflict () &&
-           !named ("conflict-skip") && !named ("partial-conflict-copy");
+           !named ("conflict-skip") && !named ("partial-conflict-copy") &&
+           !named ("readonly-source-folder-move") && !named ("readonly-source-folder-existing-move") &&
+           !named ("cancel-existing-destination-snapshot");
 }
 
 static void
@@ -2200,6 +2219,9 @@ test_copy_integrity (void)
         g_free (name);
     }
 
+    if (named ("readonly-source-folder-copy") || named ("readonly-source-folder-move") ||
+        named ("readonly-source-folder-existing-move"))
+        g_assert_cmpint (g_chmod (fixture.source_dir, 0555), ==, 0);
     nemo_file_operations_set_verify_copies (fixture.test->verify);
     g_settings_set_boolean (nemo_preferences, "safe-cross-fs-copy", !named ("fallback-move"));
     GFile *dest = g_file_new_for_path (fixture.dest_dir);
@@ -2221,7 +2243,32 @@ test_copy_integrity (void)
     g_assert_true (fixture.done);
     g_assert_cmpuint (fixture.finished, ==, 1);
     g_assert_cmpint (fixture.power_warnings, ==, 1);
+    if (named ("readonly-source-folder-copy") || named ("readonly-source-folder-move") ||
+        named ("readonly-source-folder-existing-move"))
+        g_assert_cmpint (g_chmod (fixture.source_dir, 0700), ==, 0);
     g_assert_cmpint (fixture.success, ==, successful_case ());
+    if (named ("cancel-existing-destination-snapshot")) {
+        Item *item = g_ptr_array_index (fixture.items, 0);
+        g_assert_cmpuint (item->target_hash_reads, ==, 1);
+        g_assert_cmpint (item->writes, ==, 0);
+        g_assert_cmpint (item->publish, ==, 0);
+        g_assert_cmpint (fixture.conflicts, ==, 0);
+    }
+    if (named ("readonly-source-folder-move") || named ("readonly-source-folder-existing-move")) {
+        for (guint i = 0; i < fixture.items->len; i++) {
+            Item *item = g_ptr_array_index (fixture.items, i);
+            g_assert_cmpint (item->writes, ==, 0);
+            g_assert_cmpint (item->publish, ==, 0);
+            g_assert_cmpint (item->deleted, ==, 0);
+            g_assert_cmpuint (item->source_hash_reads, ==, 0);
+            g_assert_cmpuint (item->target_hash_reads, ==, 0);
+            if (fixture.test->replace)
+                assert_contents (item->dest, previous);
+            else
+                g_assert_false (exists (item->dest));
+        }
+        g_assert_cmpint (fixture.conflicts, ==, 0);
+    }
     g_assert_cmpint (fixture.result.operation, ==, fixture.test->move ?
                      NEMO_PROGRESS_OPERATION_MOVE : NEMO_PROGRESS_OPERATION_COPY);
     g_assert_cmpint (fixture.result.verification_requested, ==, fixture.test->verify);
@@ -2269,6 +2316,8 @@ test_copy_integrity (void)
         g_assert_cmpuint (fixture.result.completed_regular_files, ==, 1);
         g_assert_cmpuint (fixture.result.checksum_verified_files, ==, 1);
     }
+    if (named ("verified-copy") || named ("fallback-move") || named ("real-crossfs-move"))
+        g_assert_true (fixture.staged_check_reported);
     if (is_link && successful_case ()) {
         g_assert_cmpuint (fixture.result.checksum_verified_files, ==, 0);
         g_assert_cmpuint (fixture.result.verified_symlinks, ==, 1);

@@ -597,6 +597,10 @@ progress_ui_handler_ensure_window (NemoProgressUIHandler *self)
     gtk_box_pack_start (GTK_BOX (body), frame, FALSE, FALSE, 0);
 #ifdef NEMO_SMPL
     priv->completed_section = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *completed_heading = gtk_label_new (_("Finished operations (newest first)"));
+    gtk_label_set_xalign (GTK_LABEL (completed_heading), 0.0);
+    gtk_widget_set_margin_start (completed_heading, 12);
+    gtk_box_pack_start (GTK_BOX (priv->completed_section), completed_heading, FALSE, FALSE, 6);
     priv->completed_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
     gtk_container_set_border_width (GTK_CONTAINER (priv->completed_list), 12);
     gtk_container_add (GTK_CONTAINER (priv->completed_section), priv->completed_list);
@@ -946,20 +950,29 @@ static GtkWidget *
 progress_ui_handler_add_completed (NemoProgressUIHandler *self,
                                    const char *summary,
                                    const char *text,
-                                   gboolean expand_details)
+                                   gboolean expand_details,
+                                   NemoProgressOutcome outcome)
 {
     GtkWidget *row, *label, *details;
 
     progress_ui_handler_ensure_window (self);
     if (self->priv->completed_count == COMPLETION_HISTORY_LIMIT) {
         GList *children = gtk_container_get_children (GTK_CONTAINER (self->priv->completed_list));
-        progress_ui_handler_dismiss_result (GTK_WIDGET (children->data));
+        progress_ui_handler_dismiss_result (GTK_WIDGET (g_list_last (children)->data));
         g_list_free (children);
         self->priv->completed_count--;
         gtk_widget_show (self->priv->history_notice);
     }
     row = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
     g_object_set_data_full (G_OBJECT (row), "result-text", g_strdup (text), g_free);
+    if (outcome == NEMO_PROGRESS_OUTCOME_SUCCESS) {
+        GtkWidget *bar = gtk_progress_bar_new ();
+        gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (bar), 1.0);
+        gtk_progress_bar_set_show_text (GTK_PROGRESS_BAR (bar), TRUE);
+        gtk_progress_bar_set_text (GTK_PROGRESS_BAR (bar), _("100% - Done"));
+        g_object_set_data (G_OBJECT (row), "completion-bar", bar);
+        gtk_box_pack_start (GTK_BOX (row), bar, FALSE, FALSE, 0);
+    }
     label = completion_label_new (summary);
     g_object_set_data (G_OBJECT (row), "summary-label", label);
     gtk_box_pack_start (GTK_BOX (row), label, FALSE, FALSE, 0);
@@ -969,6 +982,7 @@ progress_ui_handler_add_completed (NemoProgressUIHandler *self,
     gtk_expander_set_expanded (GTK_EXPANDER (details), expand_details);
     gtk_box_pack_start (GTK_BOX (row), details, FALSE, FALSE, 0);
     gtk_box_pack_start (GTK_BOX (self->priv->completed_list), row, FALSE, FALSE, 0);
+    gtk_box_reorder_child (GTK_BOX (self->priv->completed_list), row, 0);
     gtk_widget_show_all (row);
     gtk_widget_show (self->priv->completed_section);
     gtk_widget_show (self->priv->quiet_check);
@@ -1004,7 +1018,7 @@ progress_ui_handler_show_results (GSimpleAction *action,
     }
     if (!found) {
         progress_ui_handler_add_completed (self, _("Earlier completion notification"),
-                                           text, TRUE);
+                                           text, TRUE, NEMO_PROGRESS_OUTCOME_UNKNOWN);
     }
     self->priv->should_show_status_icon = FALSE;
     progress_ui_handler_hide_status (self);
@@ -1048,11 +1062,21 @@ operation_finished (NemoProgressInfo *info, OperationWatch *watch)
 
     self->priv->active_infos--;
     self->priv->infos = g_list_remove (self->priv->infos, info);
+    if (self->priv->list != NULL) {
+        GList *children = gtk_container_get_children (GTK_CONTAINER (self->priv->list));
+        for (GList *l = children; l != NULL; l = l->next) {
+            NemoProgressInfoWidget *widget = NEMO_PROGRESS_INFO_WIDGET (l->data);
+            if (widget->priv->info == info)
+                gtk_widget_destroy (GTK_WIDGET (widget));
+        }
+        g_list_free (children);
+    }
     /* Generic jobs (permissions, trash, etc.) report errors in their own dialogs;
      * they do not supply a transfer result to preserve in this history. */
     if (report)
         row = progress_ui_handler_add_completed (self, summary, text,
-                                                 result.outcome != NEMO_PROGRESS_OUTCOME_SUCCESS);
+                                                 result.outcome != NEMO_PROGRESS_OUTCOME_SUCCESS,
+                                                 result.outcome);
     if (self->priv->list != NULL)
         ensure_first_separator_hidden (self);
     if (self->priv->active_infos == 0 && self->priv->progress_window != NULL) {

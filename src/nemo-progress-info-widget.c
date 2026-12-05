@@ -84,6 +84,26 @@ update_progress (NemoProgressInfoWidget *self)
 	double progress;
 
 	progress = nemo_progress_info_get_progress (self->priv->info);
+#ifdef NEMO_SMPL
+	NemoProgressResult result;
+	if (nemo_progress_info_get_result (self->priv->info, &result) &&
+	    (result.operation == NEMO_PROGRESS_OPERATION_COPY ||
+	     result.operation == NEMO_PROGRESS_OPERATION_MOVE)) {
+		if (self->priv->pulse_source != 0) {
+			g_source_remove (self->priv->pulse_source);
+			self->priv->pulse_source = 0;
+		}
+		double transferred = nemo_progress_info_get_transfer_progress (self->priv->info);
+		g_autofree char *text = g_strdup_printf (
+			progress < 0 ? _("%u%% transferred (still working)") : _("%u%% transferred"),
+			(guint) (transferred * 100));
+		gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (self->priv->progress_bar),
+		                              progress == 1.0 ? 1.0 : MIN (transferred, 0.99));
+		gtk_progress_bar_set_show_text (GTK_PROGRESS_BAR (self->priv->progress_bar), TRUE);
+		gtk_progress_bar_set_text (GTK_PROGRESS_BAR (self->priv->progress_bar), text);
+		return;
+	}
+#endif
 	if (progress < 0) {
 		gtk_progress_bar_pulse (GTK_PROGRESS_BAR (self->priv->progress_bar));
 #ifdef NEMO_SMPL
@@ -117,6 +137,9 @@ cancel_clicked (GtkWidget *button,
 		NemoProgressInfoWidget *self)
 {
 	nemo_progress_info_cancel (self->priv->info);
+	nemo_progress_info_set_status (self->priv->info, _("Cancellation requested"));
+	nemo_progress_info_set_details (self->priv->info,
+	                               _("Waiting for the current operation to return; keep the device connected."));
 
     NemoJobQueue *queue = nemo_job_queue_get ();
     nemo_job_queue_start_job_by_info (queue, self->priv->info);

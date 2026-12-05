@@ -124,6 +124,8 @@ struct _NemoTransferTransaction {
     struct stat publication_identity;
     char *archive_checksum;
     TransferSnapshot original;
+    NemoTransferProgressCallback progress_callback;
+    gpointer progress_data;
 };
 
 struct _NemoTransferUndo {
@@ -585,6 +587,19 @@ guard_directory (NemoTransferGuard *guard, GFile *file, gboolean destination,
     return directory;
 }
 
+static gboolean
+move_source_access_check (TransferDirectory *parent, GError **error)
+{
+    if (faccessat (parent->fd, ".", W_OK | X_OK, AT_EACCESS) == 0)
+        return TRUE;
+    int saved_errno = errno;
+    g_set_error (error, G_IO_ERROR, g_io_error_from_errno (saved_errno),
+                 _("Cannot move from source folder \"%s\": %s. "
+                   "Use Copy to keep the source file."),
+                 parent->path, g_strerror (saved_errno));
+    return FALSE;
+}
+
 NemoTransferGuard *
 nemo_transfer_guard_new (GList *sources, GFile *destination, gboolean move)
 {
@@ -640,8 +655,11 @@ nemo_transfer_guard_new (GList *sources, GFile *destination, gboolean move)
         if (move || !destination || supported) {
             if (!parent)
                 unsupported (&guard->error);
-            else
-                guard_directory (guard, parent, !destination, TRUE, &guard->error);
+            else {
+                TransferDirectory *directory = guard_directory (guard, parent, !destination, TRUE, &guard->error);
+                if (directory && move)
+                    move_source_access_check (directory, &guard->error);
+            }
         }
     }
     return guard;
@@ -874,9 +892,10 @@ nemo_transfer_guard_describe_destination (NemoTransferGuard *guard, GFile *desti
 }
 
 static gboolean
-snapshot_at (int parent, const char *name, TransferSnapshot *snapshot,
-             gboolean hash, gboolean synchronize, GCancellable *cancel,
-             GError **error)
+snapshot_at_progress (int parent, const char *name, TransferSnapshot *snapshot,
+                      gboolean hash, gboolean synchronize, GCancellable *cancel,
+                      NemoTransferProgressCallback callback, gpointer data,
+                      const char *phase, GError **error)
 {
     snapshot_clear (snapshot);
     if (fstatat (parent, name, &snapshot->stat, AT_SYMLINK_NOFOLLOW) < 0)
@@ -921,6 +940,9 @@ snapshot_at (int parent, const char *name, TransferSnapshot *snapshot,
         GChecksum *checksum = g_checksum_new (G_CHECKSUM_SHA256);
         guchar buffer[128 * 1024];
         guint64 count = 0;
+        gint64 reported_at = g_get_monotonic_time ();
+        if (callback)
+            callback (phase, 0, before.st_size, data);
         while (ok) {
             if (g_cancellable_set_error_if_cancelled (cancel, error)) {
                 ok = FALSE;
@@ -937,11 +959,18 @@ snapshot_at (int parent, const char *name, TransferSnapshot *snapshot,
                 break;
             count += got;
             g_checksum_update (checksum, buffer, got);
+            gint64 now = g_get_monotonic_time ();
+            if (callback && now - reported_at >= 200 * 1000) {
+                callback (phase, count, before.st_size, data);
+                reported_at = now;
+            }
         }
         if (ok && count != (guint64) before.st_size)
             ok = changed (error);
         if (ok)
             snapshot->checksum = g_strdup (g_checksum_get_string (checksum));
+        if (ok && callback)
+            callback (phase, count, before.st_size, data);
         g_checksum_free (checksum);
     }
     if (ok && (fstat (fd, &after) < 0 ||
@@ -957,6 +986,42 @@ snapshot_at (int parent, const char *name, TransferSnapshot *snapshot,
 }
 
 static gboolean
+snapshot_at (int parent, const char *name, TransferSnapshot *snapshot,
+             gboolean hash, gboolean synchronize, GCancellable *cancel,
+             GError **error)
+{
+    return snapshot_at_progress (parent, name, snapshot, hash, synchronize, cancel,
+                                 NULL, NULL, NULL, error);
+}
+
+void
+nemo_transfer_transaction_set_progress_callback (NemoTransferTransaction *transaction,
+                                                  NemoTransferProgressCallback callback,
+                                                  gpointer data)
+{
+    transaction->progress_callback = callback;
+    transaction->progress_data = data;
+}
+
+static void
+transaction_report_phase (NemoTransferTransaction *transaction, const char *phase)
+{
+    if (transaction->progress_callback)
+        transaction->progress_callback (phase, -1, -1, transaction->progress_data);
+}
+
+static gboolean
+transaction_snapshot (NemoTransferTransaction *transaction, int parent, const char *name,
+                      TransferSnapshot *snapshot, gboolean hash, gboolean synchronize,
+                      const char *phase, GCancellable *cancel, GError **error)
+{
+    transaction_report_phase (transaction, phase);
+    return snapshot_at_progress (parent, name, snapshot, hash, synchronize, cancel,
+                                 transaction->progress_callback, transaction->progress_data,
+                                 phase, error);
+}
+
+static gboolean
 snapshot_matches (const TransferSnapshot *expected, const TransferSnapshot *current)
 {
     return same_contents_metadata (&expected->stat, &current->stat) &&
@@ -965,8 +1030,11 @@ snapshot_matches (const TransferSnapshot *expected, const TransferSnapshot *curr
 }
 
 gboolean
-nemo_transfer_guard_expect (NemoTransferGuard *guard, GFile *destination, GError **error)
+nemo_transfer_guard_expect (NemoTransferGuard *guard, GFile *destination,
+                            GCancellable *cancel, GError **error)
 {
+    if (g_cancellable_set_error_if_cancelled (cancel, error))
+        return FALSE;
     if (g_hash_table_contains (guard->expected, destination))
         return TRUE;
     g_autoptr (GFile) parent = g_file_get_parent (destination);
@@ -975,7 +1043,7 @@ nemo_transfer_guard_expect (NemoTransferGuard *guard, GFile *destination, GError
         return FALSE;
     g_autofree char *name = g_file_get_basename (destination);
     TransferSnapshot *snapshot = g_new0 (TransferSnapshot, 1);
-    if (!snapshot_at (directory->fd, name, snapshot, TRUE, FALSE, NULL, error)) {
+    if (!snapshot_at (directory->fd, name, snapshot, TRUE, FALSE, cancel, error)) {
         snapshot_free (snapshot);
         return FALSE;
     }
@@ -2181,6 +2249,8 @@ nemo_transfer_transaction_new (NemoTransferGuard *guard, GFile *source, GFile *d
             !snapshot_at (transaction->source_parent->fd, transaction->source_name,
                           &transaction->source_before, FALSE, FALSE, cancel, error))
             goto failed;
+        if (guard->move && !move_source_access_check (transaction->source_parent, error))
+            goto failed;
     }
     TransferDirectory *root = recovery_parent (guard, transaction->destination_parent, TRUE);
     gboolean replacement = g_hash_table_contains (guard->expected, destination);
@@ -2282,9 +2352,11 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
         !recovery_identity_check (&transaction->recovery, error) ||
         g_cancellable_set_error_if_cancelled (cancel, error))
         goto out;
-    if (!snapshot_at (transaction->recovery.fd, "payload", &transaction->installed,
-                      !transaction->native_source,
-                      S_ISLNK (transaction->stage_identity.st_mode), cancel, error))
+    if (!transaction_snapshot (transaction, transaction->recovery.fd, "payload",
+                               &transaction->installed, !transaction->native_source,
+                               S_ISLNK (transaction->stage_identity.st_mode),
+                               _("Checking the staged file before giving it its final name"),
+                               cancel, error))
         goto out;
     if (!same_inode (&transaction->stage_identity, &transaction->installed.stat)) {
         changed (error);
@@ -2296,16 +2368,20 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
         goto out;
     }
     if (overwrite && expected) {
-        if (!snapshot_at (parent->fd, transaction->destination_name, &current,
-                          TRUE, TRUE, cancel, error))
+        if (!transaction_snapshot (transaction, parent->fd, transaction->destination_name,
+                                   &current, TRUE, TRUE,
+                                   _("Flushing and checking the existing destination before replacement"),
+                                   cancel, error))
             goto out;
         if (!snapshot_matches (expected, &current)) {
             changed (error);
             goto out;
         }
+        transaction_report_phase (transaction, _("Flushing destination folder changes to storage; keep the device connected"));
         if (!sync_fd (parent->fd, cancel, error))
             goto out;
         gboolean exchange = transaction->recovery.parent->exchange_capability != TRANSFER_EXCHANGE_UNSUPPORTED;
+        transaction_report_phase (transaction, _("Replacing the destination with the copied file"));
         if (exchange && !rename_entry (transaction->recovery.fd, "payload", parent->fd,
                                       transaction->destination_name, RENAME_EXCHANGE, error)) {
             if (!g_error_matches (*error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))
@@ -2315,6 +2391,7 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
             exchange = FALSE;
         }
         if (!exchange) {
+            transaction_report_phase (transaction, _("Preserving and checking the previous destination for recovery"));
             if (!capture_previous_destination (transaction, expected, published, cancel, error) ||
                 !directory_check (parent, error) ||
                 !recovery_identity_check (&transaction->recovery, error) ||
@@ -2327,6 +2404,7 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
         }
         transaction->backup = TRUE;
     } else {
+        transaction_report_phase (transaction, _("Giving the copied file its final destination name"));
         if (!rename_entry (transaction->recovery.fd, "payload", parent->fd,
                            transaction->destination_name, RENAME_NOREPLACE, error))
             goto rename_failed;
@@ -2339,7 +2417,10 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
         snapshot_clear (&current);
         report_recovery_entry (guard, &transaction->recovery, backup_slot (transaction),
                                _("The previous destination was preserved for recovery and undo."));
-        if (!snapshot_at (transaction->recovery.fd, backup_slot (transaction), &current, TRUE, TRUE, cancel, error) ||
+        if (!transaction_snapshot (transaction, transaction->recovery.fd, backup_slot (transaction),
+                                   &current, TRUE, TRUE,
+                                   _("Flushing and checking the previous destination saved for recovery"),
+                                   cancel, error) ||
             !snapshot_matches (expected, &current)) {
             if (!*error)
                 changed (error);
@@ -2349,20 +2430,24 @@ nemo_transfer_transaction_publish (NemoTransferTransaction *transaction, gboolea
         transaction->original = current;
         memset (&current, 0, sizeof current);
     }
+    transaction_report_phase (transaction, _("Flushing destination folder changes to storage; keep the device connected"));
     if (!sync_fd (parent->fd, cancel, error) ||
         !sync_fd (transaction->recovery.fd, cancel, error) ||
         !directory_check (parent, error) ||
         !recovery_identity_check (&transaction->recovery, error))
         goto out;
     snapshot_clear (&current);
-    if (!snapshot_at (parent->fd, transaction->destination_name, &current,
-                      transaction->installed.checksum != NULL, FALSE, cancel, error) ||
+    if (!transaction_snapshot (transaction, parent->fd, transaction->destination_name, &current,
+                               transaction->installed.checksum != NULL, FALSE,
+                               _("Checking the file at its final destination name"),
+                               cancel, error) ||
         !snapshot_matches (&transaction->installed, &current)) {
         if (!*error)
             changed (error);
         goto out;
     }
     transaction->publication_identity = current.stat;
+    transaction_report_phase (transaction, _("Saving and flushing the transfer recovery record; keep the device connected"));
     if (!recovery_record (transaction, &transaction->recovery, "published", cancel, error))
         goto out;
     if (!check_directory_close (parent->fd, error) ||
@@ -2376,7 +2461,7 @@ rename_failed:
         report_replacement_error (transaction, *error);
     if (g_error_matches (*error, G_IO_ERROR, G_IO_ERROR_EXISTS) && !transaction->replacement_started) {
         GError *snapshot_error = NULL;
-        if (!nemo_transfer_guard_expect (guard, transaction->destination, &snapshot_error)) {
+        if (!nemo_transfer_guard_expect (guard, transaction->destination, cancel, &snapshot_error)) {
             g_clear_error (error);
             g_propagate_error (error, snapshot_error);
         }
@@ -2801,6 +2886,8 @@ nemo_transfer_transaction_free (NemoTransferTransaction *transaction)
 {
     if (!transaction)
         return;
+    transaction->progress_callback = NULL;
+    transaction->progress_data = NULL;
     g_clear_object (&transaction->source_file);
     g_clear_object (&transaction->destination_file);
     if (!g_atomic_int_dec_and_test (&transaction->refs)) {
@@ -2931,6 +3018,8 @@ nemo_transfer_native_move (NemoTransferGuard *guard, GFile *source, GFile *desti
     if (!source_parent)
         return FALSE;
     g_autoptr (TransferDirectory) source_pin = directory_hold (source_parent);
+    if (!move_source_access_check (source_parent, error))
+        return FALSE;
     TransferDirectory *destination_parent = guard_directory (guard, destination_parent_file, TRUE, FALSE, error);
     if (!destination_parent)
         return FALSE;
@@ -2956,7 +3045,7 @@ nemo_transfer_native_move (NemoTransferGuard *guard, GFile *source, GFile *desti
         return transfer_error (error, _("Could not inspect the move source"));
     }
     if (fstatat (destination_parent->fd, destination_name, &destination_stat, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!nemo_transfer_guard_expect (guard, destination, error))
+        if (!nemo_transfer_guard_expect (guard, destination, cancel, error))
             return FALSE;
         if (!overwrite) {
             g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_EXISTS, _("File exists"));

@@ -10,6 +10,8 @@
 typedef struct _NemoTransferGuard NemoTransferGuard;
 typedef struct _NemoTransferTransaction NemoTransferTransaction;
 typedef struct _NemoTransferUndo NemoTransferUndo;
+typedef void (*NemoTransferProgressCallback) (const char *phase, goffset current,
+                                             goffset total, gpointer data);
 
 NemoTransferGuard *nemo_transfer_guard_new (GList *sources, GFile *destination,
                                           gboolean move);
@@ -25,7 +27,7 @@ GFile *nemo_transfer_guard_directory (NemoTransferGuard *guard, GFile *directory
 gboolean nemo_transfer_retire_directory (NemoTransferGuard *guard, GFile *source,
                                         GCancellable *cancellable, GError **error);
 gboolean nemo_transfer_guard_expect (NemoTransferGuard *guard, GFile *destination,
-                                    GError **error);
+                                    GCancellable *cancellable, GError **error);
 char *nemo_transfer_guard_take_details (NemoTransferGuard *guard);
 void nemo_transfer_guard_describe_destination (NemoTransferGuard *guard, GFile *destination);
 
@@ -36,6 +38,9 @@ NemoTransferTransaction *nemo_transfer_transaction_new (NemoTransferGuard *guard
 GFile *nemo_transfer_transaction_source (NemoTransferTransaction *transaction);
 GFile *nemo_transfer_transaction_destination (NemoTransferTransaction *transaction);
 GFile *nemo_transfer_transaction_stage (NemoTransferTransaction *transaction);
+void nemo_transfer_transaction_set_progress_callback (NemoTransferTransaction *transaction,
+                                                       NemoTransferProgressCallback callback,
+                                                       gpointer data);
 gboolean nemo_transfer_transaction_stage_created (NemoTransferTransaction *transaction,
                                                   GError **error);
 /* published also signals a changed/uncertain namespace on failure: do not retry.

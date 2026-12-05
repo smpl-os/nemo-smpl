@@ -100,7 +100,7 @@ as checksum-verified copies. Synchronization can still take time on busy storage
 Move progress identifies the current file, and open panes update after each
 completed native move rather than waiting for the whole batch.
 Before payload copying, progress identifies preparation and synchronization
-of destination recovery storage, with an indeterminate progress bar and elapsed
+of destination recovery storage, with a steady transfer-percentage bar and elapsed
 waiting time rather than a transfer-speed or completion-time estimate.
 A slow or unresponsive device can block that flush while no payload bytes have
 been copied; Nemo does not bypass it. Cancellation during this wait is reported
@@ -108,9 +108,26 @@ as requested, not completed: the kernel storage operation must return first.
 Keep removable storage connected until the operation finishes.
 After payload copying, the dialog stays active and names flushing, checksum
 verification (when required), destination installation, and recovery
-finalization. These phases use indeterminate progress rather than treating
-all bytes written as operation completion. Copied moves also report safe
+finalization. The bar shows the measured percentage transferred and holds it
+steady during storage waits instead of bouncing. "100% transferred (still
+working)" means all payload data has been transferred, not that flushing,
+verification or finalization has completed; the bar remains short of full
+until successful completion. Copied moves also report safe
 source removal; completion is emitted only after the remaining work returns.
+Checks inside destination finalization identify checksum reads of the staged
+file and the file at its final name, with their own measured read percentage.
+Renaming the file, flushing folder changes, and saving recovery records are
+labelled separately; these steps do not install software. The checksum-read
+percentage is not an overall completion estimate.
+Moves check source-folder write/search access at enqueue time, before reading
+existing destination contents or staging payload data, so a readable but
+non-writable release folder fails early with guidance
+to use Copy instead. Final source-removal checks still apply: permissions and
+storage state can change during a transfer.
+Cancellation is checked between reads while fingerprinting an existing
+destination, including before the replacement question. The Cancel button
+reports the pending request; a kernel storage operation already in progress
+must return before the worker can stop.
 
 Unsupported destinations are refused rather than silently receiving weaker
 protection. This includes remote destinations and unqualified network/FUSE
@@ -128,6 +145,10 @@ writer race, or certify that a remote server committed data to physical media.
 See [transfer behavior and recovery limits](FEATURES.md#verify-after-copymove).
 
 File Operations shows the transfer result and SHA-256 verification summary.
+Finished results are separated from active transfers and listed newest first.
+Successful completion shows a non-interactive **100% - Done** bar; cancelled
+or failed results never receive that success indicator. Finished transfers
+leave no active percentage bar or pause/cancel controls behind.
 Use **Dock** to attach it to a resizable area at the bottom of Nemo, or **Undock**
 to return it to a separate window. Nemo remembers that choice. Closing the
 hosting Nemo window leaves transfers running in the background; reopening a

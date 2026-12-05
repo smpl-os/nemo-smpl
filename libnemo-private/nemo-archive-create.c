@@ -1022,7 +1022,7 @@ run_archive (ArchiveJob *job, GError **error)
         }
         if (!S_ISREG (job->destination_identity.st_mode))
             return failure (error, _("Only an existing regular archive file can be replaced."));
-        if (!nemo_transfer_guard_expect (job->guard, job->destination, error))
+        if (!nemo_transfer_guard_expect (job->guard, job->destination, job->cancel, error))
             return FALSE;
         struct stat current;
         if (lstat (destination_path, &current) < 0 ||

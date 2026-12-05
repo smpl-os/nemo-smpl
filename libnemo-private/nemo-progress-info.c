@@ -65,6 +65,7 @@ struct _NemoProgressInfo
 	gboolean paused;
     gboolean queued;
 #ifdef NEMO_SMPL
+	double transfer_progress;
 	NemoProgressResult result;
 	gboolean result_set;
 	gboolean finished_cancelled;
@@ -529,6 +530,17 @@ nemo_progress_info_get_progress (NemoProgressInfo *info)
 	return res;
 }
 
+#ifdef NEMO_SMPL
+double
+nemo_progress_info_get_transfer_progress (NemoProgressInfo *info)
+{
+	g_mutex_lock (&info->info_lock);
+	double progress = info->transfer_progress;
+	g_mutex_unlock (&info->info_lock);
+	return progress;
+}
+#endif
+
 void
 nemo_progress_info_cancel (NemoProgressInfo *info)
 {
@@ -929,6 +941,9 @@ nemo_progress_info_set_progress (NemoProgressInfo *info,
 	
 	g_mutex_lock (&info->info_lock);
 	
+#ifdef NEMO_SMPL
+	info->transfer_progress = current_percent;
+#endif
 	if (info->activity_mode || /* emit on switch from activity mode */
 	    fabs (current_percent - info->progress) > 0
 	    ) {

@@ -704,7 +704,7 @@ publish_copy (NemoTransferGuard *guard, const char *source_path,
     g_autoptr (GFile) destination = g_file_new_for_path (destination_path);
     g_autoptr (GError) error = NULL;
     if (replace) {
-        g_assert_true (nemo_transfer_guard_expect (guard, destination, &error));
+        g_assert_true (nemo_transfer_guard_expect (guard, destination, NULL, &error));
         g_assert_no_error (error);
     }
     NemoTransferTransaction *transaction =
@@ -1094,7 +1094,7 @@ unknown_namespace (gconstpointer data)
     g_autoptr (GFile) source = g_file_new_for_path (source_path);
     g_autoptr (GFile) destination = g_file_new_for_path (destination_path);
     g_autoptr (GError) error = NULL;
-    g_assert_true (nemo_transfer_guard_expect (guard, destination, &error));
+    g_assert_true (nemo_transfer_guard_expect (guard, destination, NULL, &error));
     g_assert_no_error (error);
     NemoTransferTransaction *transaction =
         nemo_transfer_transaction_new (guard, source, destination, NULL, &error);
@@ -1122,7 +1122,7 @@ recovery_mount_boundary (gconstpointer data)
     g_autoptr (GFile) source = g_file_new_for_path (source_path);
     g_autoptr (GFile) destination = g_file_new_for_path (destination_path);
     g_autoptr (GError) error = NULL;
-    g_assert_true (nemo_transfer_guard_expect (guard, destination, &error));
+    g_assert_true (nemo_transfer_guard_expect (guard, destination, NULL, &error));
     g_assert_no_error (error);
     g_assert_cmpuint (mount_table_parses, ==, 1);
 
@@ -1895,7 +1895,7 @@ replacement_contract (gconstpointer data)
     GList sources = { .data = source };
     NemoTransferGuard *guard = nemo_transfer_guard_new (&sources, root, test->move);
     g_autoptr (GError) error = NULL;
-    g_assert_true (nemo_transfer_guard_expect (guard, destination, &error));
+    g_assert_true (nemo_transfer_guard_expect (guard, destination, NULL, &error));
     g_assert_no_error (error);
     replacement = (typeof (replacement)) {
         .test = test, .fixture = fixture, .cancel = cancel,

@@ -99,6 +99,9 @@ void          nemo_progress_info_attach_dialog (NemoProgressInfo *info,
 /* Main-thread origin tracking; the getter returns a reference, or NULL. */
 void          nemo_progress_info_set_parent_window (NemoProgressInfo *info, GtkWindow *window);
 GtkWindow *   nemo_progress_info_get_parent_window (NemoProgressInfo *info);
+/* Last measured transfer fraction, retained during unmeasurable storage work.
+ * Reaching 1.0 here means data transferred, not operation completion. */
+double        nemo_progress_info_get_transfer_progress (NemoProgressInfo *info);
 #endif
 
 GType nemo_progress_info_get_type (void) G_GNUC_CONST;
