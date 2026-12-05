@@ -95,6 +95,7 @@ static const TestCase cases[] = {
     { "recovery-fsync", RECOVERY_SYNC, TRUE, FALSE, TRUE, TRUE },
     { "directory-open", DIR_OPEN, TRUE, FALSE, TRUE, TRUE },
     { "cancel-before-write", CANCEL_CREATE, TRUE, FALSE, TRUE, TRUE },
+    { "cancel-during-recovery-wait", CANCEL_CREATE, TRUE, FALSE, TRUE, TRUE },
     { "cancel-during-write", CANCEL_WRITE, TRUE, FALSE, TRUE, TRUE },
     { "cancel-after-publish", CANCEL_PUBLISH, TRUE, FALSE, TRUE, TRUE },
     { "cancel-before-delete", CANCEL_DELETE, TRUE, FALSE, TRUE, TRUE },
@@ -207,6 +208,7 @@ static struct {
     NemoProgressResult result;
     guint finished;
     gboolean running, done, success, timed_out;
+    gboolean recovery_wait_tested;
     int sequence, injections, conflicts, warnings, cleanup_warnings, attempts, ancestor_syncs;
     int power_warnings, mismatch_warnings, readback_warnings, cleanup_logs;
     int raced_mkdir_attempts, source_move_attempts, backend_children;
@@ -630,6 +632,13 @@ __wrap_read (int fd, void *buffer, size_t count)
             }
             item->checksum = ++fixture.sequence;
         } else if (stage && !stage->publish) {
+            if (named ("fallback-move") || named ("real-crossfs-move")) {
+                g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+                if (stage->stage_checksum == 0)
+                    g_assert_cmpstr (details, ==, "Verifying the copy");
+                g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
+                g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
+            }
             g_assert_false (stage->symlink);
             g_assert_cmpint (stage->syncs, >, stage->range);
             g_assert_cmpint (stage->closed, >, stage->syncs);
@@ -1035,6 +1044,32 @@ int
 __wrap_fsync (int fd)
 {
     char *path = fixture.running ? fd_path (fd) : NULL;
+    if ((named ("fallback-move") || named ("real-crossfs-move") ||
+         named ("cancel-during-recovery-wait")) &&
+        path && under (path, fixture.dest_dir) &&
+        strstr (path, "/.nemo-recovery-init-") != NULL &&
+        g_str_has_suffix (path, "/owner") && !fixture.recovery_wait_tested) {
+        fixture.recovery_wait_tested = TRUE;
+        g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+        g_assert_cmpstr (details, ==, "Preparing and synchronizing destination recovery storage");
+        if (named ("cancel-during-recovery-wait")) {
+            fixture.injections++;
+            g_cancellable_cancel (fixture.cancel);
+        }
+        g_usleep (2200000);
+        g_autofree char *waiting = nemo_progress_info_get_details (fixture.progress);
+        g_autofree char *status = nemo_progress_info_get_status (fixture.progress);
+        g_assert_cmpstr (status, ==, "Preparing destination recovery storage");
+        if (named ("cancel-during-recovery-wait")) {
+            g_assert_nonnull (strstr (waiting, "Cancellation requested"));
+            g_assert_nonnull (strstr (waiting, "waiting for the storage operation to return"));
+        } else {
+            g_assert_nonnull (strstr (waiting, "Waiting for storage to synchronize recovery data"));
+            g_assert_nonnull (strstr (waiting, "File copying has not started"));
+        }
+        g_assert_null (strstr (waiting, "seconds left"));
+        g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
+    }
     Item *item = path ? g_hash_table_lookup (fixture.stages, path) : NULL;
     if (item && item->publish)
         item = NULL;
@@ -1044,6 +1079,12 @@ __wrap_fsync (int fd)
         item = NULL;
     }
     if (item) {
+        if (named ("fallback-move") || named ("real-crossfs-move")) {
+            g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+            g_assert_cmpstr (details, ==, "Flushing the copy to storage");
+            g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
+            g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
+        }
         struct stat st;
         g_assert_cmpint (fstat (fd, &st), ==, 0);
         g_assert_cmpint (fd, ==, item->writer);
@@ -1413,6 +1454,12 @@ __wrap_renameat2 (int oldfd, const char *oldname, int newfd, const char *newname
     if (fixture.running && under (src, fixture.source_dir))
         fixture.source_move_attempts++;
     if (publication) {
+        if (named ("fallback-move") || named ("real-crossfs-move")) {
+            g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+            g_assert_cmpstr (details, ==, "Installing and synchronizing the destination");
+            g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
+            g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
+        }
         g_assert_true (flags == RENAME_NOREPLACE || flags == RENAME_EXCHANGE);
         g_assert_cmpint (oldfd, !=, AT_FDCWD);
         g_assert_cmpint (newfd, !=, AT_FDCWD);
@@ -1441,6 +1488,12 @@ __wrap_renameat2 (int oldfd, const char *oldname, int newfd, const char *newname
         }
     }
     if (result == 0 && captured && !destination_item (dst)) {
+        if (named ("fallback-move") || named ("real-crossfs-move")) {
+            g_autofree char *details = nemo_progress_info_get_details (fixture.progress);
+            g_assert_cmpstr (details, ==, "Removing and synchronizing the source after successful verification");
+            g_assert_cmpfloat (nemo_progress_info_get_progress (fixture.progress), ==, -1);
+            g_assert_false (nemo_progress_info_get_is_finished (fixture.progress));
+        }
         g_free (captured->capture);
         captured->capture = g_strdup (dst);
     }
@@ -1868,6 +1921,9 @@ test_existing_integrity (void)
     g_assert_false (fixture.timed_out);
     g_assert_true (fixture.done);
     g_assert_cmpuint (fixture.finished, ==, 1);
+    if (named ("fallback-move") || named ("real-crossfs-move") ||
+        named ("cancel-during-recovery-wait"))
+        g_assert_true (fixture.recovery_wait_tested);
     g_assert_cmpint (fixture.success, ==, !failed && !skipped);
     NemoProgressOutcome expected = fixture.test->fault == EXIST_CANCEL ? NEMO_PROGRESS_OUTCOME_CANCELLED :
         named ("existing-partial-error") ? NEMO_PROGRESS_OUTCOME_PARTIAL :

@@ -71,6 +71,9 @@ struct _NemoProgressInfoWidgetPriv {
     GtkWidget *status; /* GtkLabel */
     GtkWidget *details; /* GtkLabel */
     GtkWidget *progress_bar;
+#ifdef NEMO_SMPL
+    guint pulse_source;
+#endif
 };
 
 GType nemo_progress_info_widget_get_type (void);

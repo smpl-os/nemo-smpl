@@ -61,6 +61,23 @@ update_data (NemoProgressInfoWidget *self)
 	g_free (markup);
 }
 
+#ifdef NEMO_SMPL
+static gboolean
+pulse_waiting_progress (gpointer data)
+{
+	NemoProgressInfoWidget *self = data;
+	if (nemo_progress_info_get_progress (self->priv->info) >= 0 ||
+	    nemo_progress_info_get_is_finished (self->priv->info)) {
+		self->priv->pulse_source = 0;
+		return G_SOURCE_REMOVE;
+	}
+	if (gtk_widget_get_mapped (GTK_WIDGET (self)) &&
+	    !nemo_progress_info_get_is_paused (self->priv->info))
+		gtk_progress_bar_pulse (GTK_PROGRESS_BAR (self->priv->progress_bar));
+	return G_SOURCE_CONTINUE;
+}
+#endif
+
 static void
 update_progress (NemoProgressInfoWidget *self)
 {
@@ -69,7 +86,17 @@ update_progress (NemoProgressInfoWidget *self)
 	progress = nemo_progress_info_get_progress (self->priv->info);
 	if (progress < 0) {
 		gtk_progress_bar_pulse (GTK_PROGRESS_BAR (self->priv->progress_bar));
+#ifdef NEMO_SMPL
+		if (self->priv->pulse_source == 0)
+			self->priv->pulse_source = g_timeout_add (200, pulse_waiting_progress, self);
+#endif
 	} else {
+#ifdef NEMO_SMPL
+		if (self->priv->pulse_source != 0) {
+			g_source_remove (self->priv->pulse_source);
+			self->priv->pulse_source = 0;
+		}
+#endif
 		gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (self->priv->progress_bar), progress);
 	}
 }
@@ -251,6 +278,12 @@ nemo_progress_info_widget_dispose (GObject *obj)
 {
 	NemoProgressInfoWidget *self = NEMO_PROGRESS_INFO_WIDGET (obj);
 
+#ifdef NEMO_SMPL
+    if (self->priv->pulse_source != 0) {
+        g_source_remove (self->priv->pulse_source);
+        self->priv->pulse_source = 0;
+    }
+#endif
     if (self->priv->info != NULL) {
         g_signal_handlers_disconnect_by_data (self->priv->info, self);
     }

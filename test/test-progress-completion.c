@@ -6,6 +6,7 @@
 #include <gtk/gtk.h>
 #include "../src/nemo-application.h"
 #include "../src/nemo-window.h"
+#include "../src/nemo-progress-info-widget.h"
 #include <libnemo-private/nemo-icon-fallback.h>
 #include <libxapp/xapp-status-icon.h>
 #include <libxapp/xapp-stack-sidebar.h>
@@ -555,6 +556,8 @@ test_active_progress (void)
     NemoProgressInfo *info = new_operation ();
     drain ();
     show_operation (handler, info);
+    NemoProgressInfoWidget *widget = NEMO_PROGRESS_INFO_WIDGET (nemo_progress_info_widget_new (info));
+    g_object_ref_sink (widget);
     progress_window_close_clicked (NULL, handler);
     nemo_progress_info_set_status (info, "Copying");
     nemo_progress_info_set_progress (info, 100, 100);
@@ -572,13 +575,28 @@ test_active_progress (void)
     wait_for_progress ();
     g_assert_cmpuint (handler->priv->active_percent, ==, 0);
     g_assert_true (handler->priv->active_indeterminate);
+    g_assert_cmpuint (widget->priv->pulse_source, >, 0);
+    guint pulse_source = widget->priv->pulse_source;
+    g_usleep (250000);
+    wait_for_progress ();
+    g_assert_nonnull (g_main_context_find_source_by_id (NULL, pulse_source));
+    g_assert_false (nemo_progress_info_get_is_finished (info));
     g_assert_null (strstr (status_tooltip, "%"));
     g_assert_nonnull (strstr (gtk_window_get_title (GTK_WINDOW (handler->priv->progress_window)),
                               "Verifying existing files"));
     nemo_progress_info_set_progress (info, 0, 100);
     wait_for_progress ();
     g_assert_false (handler->priv->active_indeterminate);
+    g_assert_cmpuint (widget->priv->pulse_source, ==, 0);
+    g_assert_null (g_main_context_find_source_by_id (NULL, pulse_source));
     g_assert_cmpuint (handler->priv->active_percent, ==, 0);
+    nemo_progress_info_pulse_progress (info);
+    wait_for_progress ();
+    pulse_source = widget->priv->pulse_source;
+    g_assert_cmpuint (pulse_source, >, 0);
+    gtk_widget_destroy (GTK_WIDGET (widget));
+    g_assert_null (g_main_context_find_source_by_id (NULL, pulse_source));
+    g_object_unref (widget);
     nemo_progress_info_set_progress (info, 100, 100);
     finish_operation (info, NEMO_PROGRESS_OUTCOME_FAILED);
     g_assert_cmpfloat (nemo_progress_info_get_progress (info), <, 1.0);

@@ -98,6 +98,18 @@ without reading the moved file's contents for checksums, and are not described
 as checksum-verified copies. Synchronization can still take time on busy storage.
 Move progress identifies the current file, and open panes update after each
 completed native move rather than waiting for the whole batch.
+Before payload copying, progress identifies preparation and synchronization
+of destination recovery storage, with an indeterminate progress bar and elapsed
+waiting time rather than a transfer-speed or completion-time estimate.
+A slow or unresponsive device can block that flush while no payload bytes have
+been copied; Nemo does not bypass it. Cancellation during this wait is reported
+as requested, not completed: the kernel storage operation must return first.
+Keep removable storage connected until the operation finishes.
+After payload copying, the dialog stays active and names flushing, checksum
+verification (when required), destination installation, and recovery
+finalization. These phases use indeterminate progress rather than treating
+all bytes written as operation completion. Copied moves also report safe
+source removal; completion is emitted only after the remaining work returns.
 
 Unsupported destinations are refused rather than silently receiving weaker
 protection. This includes remote destinations and unqualified network/FUSE

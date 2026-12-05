@@ -760,7 +760,7 @@ if smpl_features_enabled
       'writer-eio', 'writer-enospc', 'writer-eintr', 'final-range-eio',
       'range-einval', 'range-enosys', 'range-eopnotsupp',
       'directory-fsync', 'recovery-fsync', 'directory-open', 'cancel-before-write',
-      'cancel-during-write', 'cancel-after-publish', 'cancel-before-delete',
+      'cancel-during-write', 'cancel-during-recovery-wait', 'cancel-after-publish', 'cancel-before-delete',
       'long-name', 'broken-symlink', 'fifo-symlink', 'folder-copy', 'folder-move',
       'folder-unverified-copy', 'folder-native-merge', 'folder-existing-race',
       'folder-new-copy', 'folder-new-move', 'folder-parent-fsync', 'folder-partial-move',

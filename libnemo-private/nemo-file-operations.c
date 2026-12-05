@@ -4324,6 +4324,8 @@ copy_move_directory (CopyMoveJob *copy_job,
 #ifdef NEMO_SMPL
 		copy_job->undo_has_changes |= creation_result == CREATE_DEST_DIR_SUCCESS;
 		if (parent_fd >= 0) {
+			nemo_progress_info_set_details (job->progress, _("Synchronizing the destination folder"));
+			nemo_progress_info_pulse_progress (job->progress);
 			gboolean synced = sync_copy_fd (parent_fd, job->cancellable, &error);
 			if (close (parent_fd) < 0 && synced) {
 				synced = copy_errno (errno, &error);
@@ -4540,6 +4542,8 @@ copy_move_directory (CopyMoveJob *copy_job,
 	if (dest_fd >= 0) {
 		gboolean synced = TRUE;
 		if (!job_aborted (job)) {
+			nemo_progress_info_set_details (job->progress, _("Synchronizing the destination folder"));
+			nemo_progress_info_pulse_progress (job->progress);
 			synced = sync_copy_fd (dest_fd, job->cancellable, &error);
 		}
 		if (close (dest_fd) < 0 && synced) {
@@ -4556,6 +4560,8 @@ copy_move_directory (CopyMoveJob *copy_job,
 	    /* Don't delete source if there was a skipped file */
 	    !local_skipped_file) {
 #ifdef NEMO_SMPL
+		nemo_progress_info_set_details (job->progress, _("Removing and synchronizing the completed source folder"));
+		nemo_progress_info_pulse_progress (job->progress);
 		if (!nemo_transfer_retire_directory (copy_job->transfer_guard, src, job->cancellable, &error)) {
 #else
 		if (!file_delete_wrapper (src, job->cancellable, &error)) {
@@ -5494,6 +5500,8 @@ static gboolean
 move_without_fallback (CopyMoveJob *copy_job, GFile *src, GFile *dest, GFileCopyFlags flags,
                        GCancellable *cancellable, gboolean *published, GError **error)
 {
+	nemo_progress_info_set_details (copy_job->common.progress, _("Moving and synchronizing filesystem changes"));
+	nemo_progress_info_pulse_progress (copy_job->common.progress);
 	return nemo_transfer_native_move (copy_job->transfer_guard, src, dest,
 	                                  (flags & G_FILE_COPY_OVERWRITE) != 0, published,
 	                                  &copy_job->transfer_undo, cancellable, error);
@@ -5782,6 +5790,7 @@ write_copy_contents (GFile *src, GFile *staging, GFileInfo *info,
 	}
 	if (ok && pdata->dest_fd >= 0) {
 		nemo_progress_info_set_details (pdata->job->common.progress, _("Flushing the copy to storage"));
+		nemo_progress_info_pulse_progress (pdata->job->common.progress);
 		int err = pace_copy_writeback (pdata->dest_fd, 0, 0, cancellable);
 		ok = err == 0 || copy_errno (err, error);
 		if (ok) {
@@ -5943,6 +5952,7 @@ copy_with_native_backend (GFile *src, GFile *staging, GFileInfo *source_info, GF
 		goto out;
 	}
 	nemo_progress_info_set_details (job->progress, _("Flushing the copy to storage"));
+	nemo_progress_info_pulse_progress (job->progress);
 	do {
 		if (g_cancellable_set_error_if_cancelled (job->cancellable, error)) {
 			goto out;
@@ -6007,6 +6017,72 @@ out:
 	g_clear_object (&payload);
 	g_clear_object (&container);
 	return ok;
+}
+
+typedef struct {
+	GMutex lock;
+	NemoProgressInfo *progress;
+	gint64 started;
+	gboolean active;
+} RecoveryWait;
+
+static gboolean
+report_recovery_wait (gpointer data)
+{
+	RecoveryWait *wait = data;
+	g_mutex_lock (&wait->lock);
+	if (wait->active) {
+		g_autoptr (GCancellable) cancel = nemo_progress_info_get_cancellable (wait->progress);
+		gint64 seconds = (g_get_monotonic_time () - wait->started) / G_USEC_PER_SEC;
+		g_autofree char *details = g_strdup_printf (
+			g_cancellable_is_cancelled (cancel) ?
+			_("Cancellation requested — waiting for the storage operation to return (%" G_GINT64_FORMAT " s). Keep the device connected.") :
+			_("Waiting for storage to synchronize recovery data (%" G_GINT64_FORMAT " s). File copying has not started; keep the device connected."),
+			seconds);
+		nemo_progress_info_set_details (wait->progress, details);
+		nemo_progress_info_pulse_progress (wait->progress);
+	}
+	g_mutex_unlock (&wait->lock);
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+recovery_wait_free (gpointer data)
+{
+	RecoveryWait *wait = data;
+	g_object_unref (wait->progress);
+	g_mutex_clear (&wait->lock);
+	g_free (wait);
+}
+
+static NemoTransferTransaction *
+prepare_copy_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest, GError **error)
+{
+	CommonJob *job = &copy_job->common;
+	g_autofree char *status = nemo_progress_info_get_status (job->progress);
+	g_autofree char *details = nemo_progress_info_get_details (job->progress);
+	RecoveryWait *wait = g_new0 (RecoveryWait, 1);
+	g_mutex_init (&wait->lock);
+	wait->progress = g_object_ref (job->progress);
+	wait->started = g_get_monotonic_time ();
+	wait->active = TRUE;
+	nemo_progress_info_set_status (job->progress, _("Preparing destination recovery storage"));
+	nemo_progress_info_set_details (job->progress,
+	                               _("Preparing and synchronizing destination recovery storage"));
+	nemo_progress_info_pulse_progress (job->progress);
+	GSource *source = g_timeout_source_new_seconds (1);
+	g_source_set_callback (source, report_recovery_wait, wait, recovery_wait_free);
+	g_source_attach (source, g_main_context_default ());
+	NemoTransferTransaction *transaction = nemo_transfer_transaction_new (
+		copy_job->transfer_guard, src, dest, job->cancellable, error);
+	g_mutex_lock (&wait->lock);
+	wait->active = FALSE;
+	nemo_progress_info_set_status (job->progress, status);
+	nemo_progress_info_set_details (job->progress, details);
+	g_mutex_unlock (&wait->lock);
+	g_source_destroy (source);
+	g_source_unref (source);
+	return transaction;
 }
 
 /* FALSE always means not completed. A changed or uncertain namespace sets
@@ -6139,8 +6215,7 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	}
 	/* Open the parent before writing so its error-tracking lifetime also
 	 * covers the rename, rather than opening a fresh fd after publication. */
-	transaction = nemo_transfer_transaction_new (copy_job->transfer_guard, src, dest,
-	                                             job->cancellable, error);
+	transaction = prepare_copy_transaction (copy_job, src, dest, error);
 	if (transaction == NULL) {
 		goto out;
 	}
@@ -6170,8 +6245,7 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 		if (attempt < 15) {
 			g_clear_error (error);
 			nemo_transfer_transaction_free (transaction);
-			transaction = nemo_transfer_transaction_new (copy_job->transfer_guard, src, dest,
-			                                             job->cancellable, error);
+			transaction = prepare_copy_transaction (copy_job, src, dest, error);
 			if (transaction == NULL) {
 				goto out;
 			}
@@ -6236,6 +6310,7 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	}
 	if (must_verify && type == G_FILE_TYPE_REGULAR) {
 		nemo_progress_info_set_details (job->progress, _("Verifying the copy"));
+		nemo_progress_info_pulse_progress (job->progress);
 		guint64 minimum_size = MAX (copied_bytes,
 			g_file_info_get_attribute_uint64 (info, G_FILE_ATTRIBUTE_STANDARD_SIZE));
 		VerifyResult result = verify_copied_file (job, src, staging, minimum_size,
@@ -6254,6 +6329,8 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 		}
 		checksum_verified = TRUE;
 	} else if (type == G_FILE_TYPE_SYMBOLIC_LINK) {
+		nemo_progress_info_set_details (job->progress, _("Verifying the copied symbolic link"));
+		nemo_progress_info_pulse_progress (job->progress);
 		GFileInfo *link = query_copy_source (staging, job->cancellable, error);
 		if (link == NULL) {
 			goto out;
@@ -6277,6 +6354,8 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	    !copy_source_unchanged (dest, *compared_dest, job->cancellable, error)) {
 		goto out;
 	}
+	nemo_progress_info_set_details (job->progress, _("Installing and synchronizing the destination"));
+	nemo_progress_info_pulse_progress (job->progress);
 	if (!nemo_transfer_transaction_publish (transaction, (flags & G_FILE_COPY_OVERWRITE) != 0,
 	                                        published, job->cancellable, error)) {
 		goto out;
@@ -6298,9 +6377,12 @@ copy_move_transaction (CopyMoveJob *copy_job, GFile *src, GFile *dest,
 	if (g_cancellable_set_error_if_cancelled (job->cancellable, error)) {
 		goto out;
 	}
+	nemo_progress_info_set_details (job->progress, _("Finalizing destination recovery records"));
 	if (!nemo_transfer_transaction_finish (transaction, error)) {
 		goto out;
 	}
+	if (copy_job->is_move)
+		nemo_progress_info_set_details (job->progress, _("Removing and synchronizing the source after successful verification"));
 	if (copy_job->is_move &&
 	    (!copy_source_unchanged (src, info, job->cancellable, error) ||
 	     !nemo_transfer_transaction_retire_source (transaction, job->cancellable, error))) {
