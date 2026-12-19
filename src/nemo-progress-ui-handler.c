@@ -737,7 +737,7 @@ progress_info_changed_cb (NemoProgressInfo *info,
             if (nemo_progress_info_get_is_finished (l->data)) {
                 continue;
             }
-            double current = nemo_progress_info_get_progress (l->data);
+            double current = nemo_progress_info_get_smooth_progress (l->data);
             indeterminate |= current < 0;
             progress += MAX (current, 0);
             i++;
